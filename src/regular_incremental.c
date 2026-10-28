@@ -35,7 +35,8 @@ typedef struct Arc Arc;
 
 struct Arc {
   int vj;
-  StateSet *Q_ij;
+  int q_src;
+  HashSet *Q_ij;
   Arc *twin;
   Arc *next;
   Arc *prev;
@@ -61,10 +62,11 @@ static Ctx *inc_create(const Dfa *dfa, int n) {
   c->mark = xmalloc(dfa->nstates * sizeof *c->mark);
   c->Q_ij = xmalloc((size_t)n * dfa->nsyms * sizeof *c->Q_ij);
   size_t ntimesQ = (size_t)n * dfa->nstates;
+  size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
   c->inarcs = xmalloc(ntimesQ * sizeof *c->inarcs);
   c->outarcs = xmalloc(ntimesQ * sizeof *c->outarcs);
-  c->indeg = xmalloc(ntimesQ * sizeof *c->indeg);
-  c->outdeg = xmalloc(ntimesQ * sizeof *c->outdeg);
+  c->indeg = xmalloc(nplus1timesQ * sizeof *c->indeg);
+  c->outdeg = xmalloc(nplus1timesQ * sizeof *c->outdeg);
   return c;
 }
 
@@ -151,6 +153,7 @@ static RegStatus rc_filter(void *p, Domains *dom) {
   generation = 1;
   for (int i = n - 1; i >= 0; i--) {
     for (int j = 0; j < m; j++) {
+      if (!DOM(dom, i, j)) continue;
       size_t Qij_idx = (size_t)i * m + j;
       HashSet *Qij_set = &c->Q_ij[Qij_idx];
       for (size_t k = 0; k < Qij_set->cap; k++) {
@@ -168,26 +171,108 @@ static RegStatus rc_filter(void *p, Domains *dom) {
           in->Q_ij = &c->Q_ij[Qij_idx];
           out->twin = in;
           in->twin = out;
+          in->q_src = qk;
+          out->q_src = qk;
 
           insert_head(&c->outarcs[out_idx], out);
           insert_head(&c->inarcs[in_idx], in);
 
-          c->outdeg[out_idx]++;
-          c->indeg[in_idx]++;
+          ++c->outdeg[out_idx];
+          ++c->indeg[in_idx];
           c->mark[qk] = generation;
         } else {
           hashset_remove(Qij_set, qk);
         }
       }
+      if (Qij_set->len == 0) DOM(dom, i, j) = 0;
     }
-    /* TODO: check BUG*/
-    for (int k = 0; k < c->N[i].len; k++) {
+    size_t k = 0;
+    while (k < c->N[i].len) {
       int qk = c->N[i].states[k];
-      if (c->mark[qk] != generation) stateset_remove(&c->N[i], qk);
+      if (c->mark[qk] != generation) {
+        stateset_remove(&c->N[i], qk);
+      } else {
+        ++k;
+      }
     }
     next_generation(&c->mark, Q, &generation);
   }
+  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
 }  // end
+
+static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
+  Ctx *c = p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+  size_t out_idx = (size_t)i * Q + qk;
+  --c->indeg[out_idx];
+  if (c->indeg[out_idx] == 0 && i < dom->n) {
+    Arc *outarc_ik = c->outarcs[out_idx];
+    while (outarc_ik) {
+      Arc *next_node = outarc_ik->next;
+      int vj = outarc_ik->vj;
+      int ql = DFA_NEXT(M, qk, vj);
+      size_t in_idx = (size_t)(i + 1) * Q + ql;
+      Arc *in = outarc_ik->twin;
+      unlink_arc(&c->inarcs[in_idx], in);
+      unlink_arc(&c->outarcs[out_idx], outarc_ik);
+      HashSet *Qij_set = outarc_ik->Q_ij;
+      free(in);
+      free(outarc_ik);
+      outarc_ik = next_node;
+      hashset_remove(Qij_set, qk);
+      if (Qij_set->len == 0) {
+        DOM(dom, i, vj) = 0;
+      }
+      decrement_indeg(c, dom, i + 1, ql);
+    }
+  }
+}
+
+static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
+  Ctx *c = p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+  size_t in_idx = (size_t)i * Q + qk;
+  --c->outdeg[in_idx];
+  if (c->outdeg[in_idx] == 0 && i > 0) {
+    Arc *inarc_ik = c->inarcs[in_idx];
+    while (inarc_ik) {
+      Arc *next_node = inarc_ik->next;
+      int vj = inarc_ik->vj;
+      int ql = inarc_ik->q_src;
+      size_t out_idx = (size_t)(i - 1) * Q + ql;
+      Arc *out = inarc_ik->twin;
+      unlink_arc(&c->outarcs[out_idx], out);
+      unlink_arc(&c->inarcs[in_idx], inarc_ik);
+      HashSet *Qiminus1j_set = out->Q_ij;
+      free(inarc_ik);
+      free(out);
+      inarc_ik = next_node;
+      hashset_remove(Qiminus1j_set, ql);
+      if (Qiminus1j_set->len == 0) {
+        DOM(dom, i - 1, vj) = 0;
+      }
+      decrement_outdeg(c, dom, i - 1, ql);
+    }
+  }
+}
+
+static void unlink_arc(Arc **head, Arc *a) {
+  if (a->prev != NULL)
+    a->prev->next = a->next;
+  else
+    *head = a->next;
+
+  if (a->next != NULL) a->next->prev = a->prev;
+
+  a->next = NULL;
+  a->prev = NULL;
+}
 
 static void next_generation(unsigned int *mark, const int Q,
                             unsigned int *generation) {
