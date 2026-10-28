@@ -51,13 +51,14 @@ typedef struct {
 typedef struct {
   const Dfa *dfa;
   int n;
-  StateSet *N;        /* n+1 insiemi di stati */
-  unsigned int *mark; /* nstates marcature temporanee */
-  ArcList *Q_ij;      /* n*m (dove m = dfa->nsyms)*/
-  ArcList *inarcs;    /* n+1*|Q| (dove |Q| = dfa->nstates) */
-  ArcList *outarcs;   /* n*|Q| */
-  int *indeg;         /* n+1*|Q| */
-  int *outdeg;        /* n*|Q| */
+  unsigned char *n_member; /* (n + 1) * Q */
+  StateSet *N;             /* n+1 insiemi di stati */
+  unsigned int *mark;      /* nstates marcature temporanee */
+  ArcList *Q_ij;           /* n*m (dove m = dfa->nsyms)*/
+  ArcList *inarcs;         /* n+1*|Q| (dove |Q| = dfa->nstates) */
+  ArcList *outarcs;        /* n*|Q| */
+  int *indeg;              /* n+1*|Q| */
+  int *outdeg;             /* n*|Q| */
 } Ctx;
 
 #define ARC_LIST_INSERT_IMPL(list, a, prev_field, next_field) \
@@ -161,6 +162,10 @@ static void inc_clear(Ctx *c) {
   if (c->mark != NULL) {
     memset(c->mark, 0, (size_t)Q * sizeof(*c->mark));
   }
+  if (c->n_member != NULL) {
+    memset(c->n_member, 0,
+           (size_t)(c->n + 1) * c->dfa->nstates * sizeof *c->n_member);
+  }
 }
 
 static void next_generation(unsigned int *mark, const int Q,
@@ -178,6 +183,7 @@ static void *inc_create(const Dfa *dfa, int n) {
   c->dfa = dfa;
   c->n = n;
   c->N = xcalloc(n + 1, sizeof *c->N);
+  c->n_member = xcalloc((size_t)(n + 1) * dfa->nstates, sizeof *c->n_member);
   c->mark = xcalloc(dfa->nstates, sizeof *c->mark);
   c->Q_ij = xcalloc((size_t)n * dfa->nsyms, sizeof *c->Q_ij);
   size_t ntimesQ = (size_t)n * dfa->nstates;
@@ -213,8 +219,10 @@ static RegStatus inc_filter(void *p, Domains *dom) {
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
   inc_clear(c);
-  /* forward: N_0 = {q0}; N_{i+1} = stati raggiunti da N_i con valori in D_i */
+  /* forward: N_0 = {q0}; N_{i+1} = stati raggiunti da N_i con valori in D_i
+   */
   stateset_add(&c->N[0], M->q0);
+  c->n_member[M->q0] = 1;
   unsigned int generation = 1;
 
   for (int i = 0; i < n; i++) {
@@ -228,8 +236,9 @@ static RegStatus inc_filter(void *p, Domains *dom) {
           if (c->mark[qi_deltakj] != generation) {
             c->mark[qi_deltakj] = generation;
             stateset_add(&c->N[i + 1], qi_deltakj);
+            c->n_member[(size_t)(i + 1) * Q + qi_deltakj] = 1;
           }
-          Arc *arc_qkj = xmalloc(sizeof *arc_qkj);
+          Arc *arc_qkj = xcalloc(1, sizeof *arc_qkj);
           arc_qkj->vj = j;
           arc_qkj->q_src = qk;
           arc_qkj->twin = NULL;
@@ -261,7 +270,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
         int qk = a->q_src;
         int nk = DFA_NEXT(M, qk, j);
         assert(nk != UNDEF);
-        if (stateset_contains(&c->N[i + 1], nk)) {
+        if (c->n_member[(size_t)(i + 1) * Q + nk]) {
           size_t in_idx = (size_t)(i + 1) * Q + nk;
           size_t out_idx = (size_t)i * Q + qk;
           Arc *in_a = xcalloc(1, sizeof *in_a);
@@ -284,11 +293,15 @@ static RegStatus inc_filter(void *p, Domains *dom) {
       }
       if (Qij->len == 0) DOM(dom, i, j) = 0;
     }
+    StateSet *N_i = &c->N[i];
     size_t k = 0;
-    while (k < c->N[i].len) {
-      int qk = c->N[i].states[k];
+
+    while (k < N_i->len) {
+      int qk = N_i->states[k];
+
       if (c->mark[qk] != generation) {
-        stateset_remove(&c->N[i], qk);
+        N_i->states[k] = N_i->states[N_i->len - 1];
+        --N_i->len;
       } else {
         ++k;
       }
