@@ -23,6 +23,7 @@
  *
  * Controllo di correttezza: gli stessi test di test_regular.c (confronto con
  * oracolo e CPU). */
+#include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <string.h>
@@ -70,7 +71,7 @@ static Ctx *inc_create(const Dfa *dfa, int n) {
   return c;
 }
 
-static void rc_destroy(void *p) {
+static void inc_destroy(void *p) {
   Ctx *c = p;
   if (!c) return;
   for (int i = 0; i <= c->n; ++i) {
@@ -99,7 +100,7 @@ static void rc_destroy(void *p) {
   free(c);
 }
 
-static RegStatus rc_filter(void *p, Domains *dom) {
+static RegStatus inc_filter(void *p, Domains *dom) {
   Ctx *c = p;
   const Dfa *M = c->dfa;
   const int n = c->n, m = M->nsyms, Q = M->nstates;
@@ -160,7 +161,8 @@ static RegStatus rc_filter(void *p, Domains *dom) {
         if (Qij_set->slots[k].state != OCCUPIED) continue;
         int qk = Qij_set->slots[k].key;
         int nk = DFA_NEXT(M, qk, j);
-        if (nk != UNDEF && stateset_contains(&c->N[i + 1], nk)) {
+        assert(nk != UNDEF);
+        if (stateset_contains(&c->N[i + 1], nk)) {
           size_t in_idx = (size_t)(i + 1) * Q + nk;
           size_t out_idx = (size_t)i * Q + qk;
           Arc *out = xmalloc(sizeof *out);
@@ -206,6 +208,7 @@ static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
   const int n = c->n, m = M->nsyms, Q = M->nstates;
   if (dom->n != n || dom->m != m)
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
+
   size_t out_idx = (size_t)i * Q + qk;
   --c->indeg[out_idx];
   if (c->indeg[out_idx] == 0 && i < dom->n) {
@@ -216,6 +219,8 @@ static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
       int ql = DFA_NEXT(M, qk, vj);
       size_t in_idx = (size_t)(i + 1) * Q + ql;
       Arc *in = outarc_ik->twin;
+      assert(in != NULL && in->twin == outarc_ik);
+
       unlink_arc(&c->inarcs[in_idx], in);
       unlink_arc(&c->outarcs[out_idx], outarc_ik);
       HashSet *Qij_set = outarc_ik->Q_ij;
@@ -228,6 +233,7 @@ static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
       }
       decrement_indeg(c, dom, i + 1, ql);
     }
+    free(outarc_ik);
   }
 }
 
@@ -237,6 +243,7 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
   const int n = c->n, m = M->nsyms, Q = M->nstates;
   if (dom->n != n || dom->m != m)
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
+
   size_t in_idx = (size_t)i * Q + qk;
   --c->outdeg[in_idx];
   if (c->outdeg[in_idx] == 0 && i > 0) {
@@ -247,6 +254,8 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
       int ql = inarc_ik->q_src;
       size_t out_idx = (size_t)(i - 1) * Q + ql;
       Arc *out = inarc_ik->twin;
+      assert(out != NULL && out->twin == inarc_ik);
+
       unlink_arc(&c->outarcs[out_idx], out);
       unlink_arc(&c->inarcs[in_idx], inarc_ik);
       HashSet *Qiminus1j_set = out->Q_ij;
@@ -259,7 +268,45 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
       }
       decrement_outdeg(c, dom, i - 1, ql);
     }
+    free(inarc_ik);
   }
+}
+
+static void propagate(void *p, Domains *dom, int i, int j) {
+  Ctx *c = p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+
+  size_t Qij_idx = (size_t)i * m + j;
+  HashSet *Qij_set = &c->Q_ij[Qij_idx];
+  for (size_t k = 0; k < Qij_set->cap; k++) {
+    if (Qij_set->slots[k].state != OCCUPIED) continue;
+    int qk = Qij_set->slots[k].key;
+    int nk = DFA_NEXT(M, qk, j);
+    assert(nk != UNDEF);
+
+    size_t out_idx = (size_t)i * Q + qk;
+    size_t in_idx = (size_t)(i + 1) * Q + nk;
+
+    Arc *outarcs_ik = c->outarcs[out_idx];
+    Arc *out_a = outarcs_ik;
+    while (out_a != NULL && out_a->vj != j) out_a = out_a->next;
+    assert(out_a != NULL);
+
+    Arc *in_a = out_a->twin;
+    assert(in_a != NULL && in_a->twin == out_a);
+
+    unlink_arc(&c->outarcs[out_idx], out_a);
+    unlink_arc(&c->inarcs[in_idx], in_a);
+    decrement_outdeg(c, dom, i, qk);
+    decrement_indeg(c, dom, i + 1, nk);
+
+    free(out_a);
+    free(in_a);
+  }
+  hashset_free(Qij_set);
 }
 
 static void unlink_arc(Arc **head, Arc *a) {
@@ -295,5 +342,11 @@ void insert_head(Arc **head, Arc *a) {
   *head = a;
 }
 
-const RegularImpl regular_incremental = {"cpu_incremental", inc_create, NULL,
-                                         NULL, NULL};
+static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
+  DOM(dom, i, j) = 0;
+  propagate(p, dom, i, j);
+  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
+}
+
+const RegularImpl regular_incremental = {
+    "cpu_incremental", inc_create, inc_filter, inc_remove_value, inc_destroy};
