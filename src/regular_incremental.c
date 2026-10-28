@@ -55,36 +55,50 @@ typedef struct {
   int *outdeg;        /* n*|Q| */
 } Ctx;
 
-static Ctx *inc_create(const Dfa *dfa, int n) {
-  Ctx *c = xmalloc(sizeof(*c));
-  c->dfa = dfa;
-  c->n = n;
-  c->N = xmalloc((n + 1) * sizeof *c->N);
-  c->mark = xmalloc(dfa->nstates * sizeof *c->mark);
-  c->Q_ij = xmalloc((size_t)n * dfa->nsyms * sizeof *c->Q_ij);
-  size_t ntimesQ = (size_t)n * dfa->nstates;
-  size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
-  c->inarcs = xmalloc(ntimesQ * sizeof *c->inarcs);
-  c->outarcs = xmalloc(ntimesQ * sizeof *c->outarcs);
-  c->indeg = xmalloc(nplus1timesQ * sizeof *c->indeg);
-  c->outdeg = xmalloc(nplus1timesQ * sizeof *c->outdeg);
-  return c;
+static void unlink_arc(Arc **head, Arc *a) {
+  if (a->prev != NULL)
+    a->prev->next = a->next;
+  else
+    *head = a->next;
+
+  if (a->next != NULL) a->next->prev = a->prev;
+
+  a->next = NULL;
+  a->prev = NULL;
 }
 
-static void inc_destroy(void *p) {
-  Ctx *c = p;
-  if (!c) return;
-  for (int i = 0; i <= c->n; ++i) {
-    stateset_free(&c->N[i]);
+static void next_generation(unsigned int *mark, const int Q,
+                            unsigned int *generation) {
+  if (*generation == UINT_MAX) {
+    memset(mark, 0, Q * sizeof *mark);
+    *generation = 1;
+  } else {
+    ++(*generation);
   }
-  free(c->N);
-  free(c->mark);
-  for (size_t k = 0; k < (size_t)c->n * c->dfa->nsyms; k++) {
-    hashset_free(&c->Q_ij[k]);
+}
+
+static void insert_head(Arc **head, Arc *a) {
+  a->prev = NULL;
+  a->next = *head;
+
+  if (*head != NULL) {
+    (*head)->prev = a;
   }
-  free(c->Q_ij);
-  for (size_t i = 0; i < (size_t)c->n * c->dfa->nstates; ++i) {
-    Arc *a = c->outarcs[i];
+
+  *head = a;
+}
+
+static void inc_clear(Ctx *c) {
+  int n = c->n;
+  int Q = c->dfa->nstates;
+  int m = c->dfa->nsyms;
+
+  for (int i = 0; i <= n; ++i) stateset_free(&c->N[i]);
+
+  for (size_t idx = 0; idx < (size_t)n * m; ++idx) hashset_free(&c->Q_ij[idx]);
+
+  for (size_t idx = 0; idx < (size_t)n * Q; ++idx) {
+    Arc *a = c->outarcs[idx];
 
     while (a != NULL) {
       Arc *next = a->next;
@@ -92,7 +106,41 @@ static void inc_destroy(void *p) {
       free(a);
       a = next;
     }
+
+    c->outarcs[idx] = NULL;
   }
+
+  memset(c->inarcs, 0, (size_t)(n + 1) * Q * sizeof(*c->inarcs));
+  memset(c->indeg, 0, (size_t)(n + 1) * Q * sizeof(*c->indeg));
+  memset(c->outdeg, 0, (size_t)n * Q * sizeof(*c->outdeg));
+  memset(c->mark, 0, (size_t)Q * sizeof(*c->mark));
+}
+
+static void *inc_create(const Dfa *dfa, int n) {
+  Ctx *c = xmalloc(sizeof(*c));
+  c->dfa = dfa;
+  c->n = n;
+  c->N = xcalloc((n + 1) * sizeof *c->N, sizeof *c->N);
+  c->mark = xcalloc(dfa->nstates * sizeof *c->mark, sizeof *c->mark);
+  c->Q_ij = xcalloc((size_t)n * dfa->nsyms * sizeof *c->Q_ij, sizeof *c->Q_ij);
+  size_t ntimesQ = (size_t)n * dfa->nstates;
+  size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
+  c->inarcs = xcalloc(nplus1timesQ * sizeof *c->inarcs, sizeof *c->inarcs);
+  c->outarcs = xcalloc(ntimesQ * sizeof *c->outarcs, sizeof *c->outarcs);
+  c->indeg = xcalloc(nplus1timesQ * sizeof *c->indeg, sizeof *c->indeg);
+  c->outdeg = xcalloc(ntimesQ * sizeof *c->outdeg, sizeof *c->outdeg);
+  return c;
+}
+
+static void inc_destroy(void *p) {
+  Ctx *c = p;
+  if (c == NULL) return;
+
+  inc_clear(c);
+
+  free(c->N);
+  free(c->mark);
+  free(c->Q_ij);
   free(c->inarcs);
   free(c->outarcs);
   free(c->indeg);
@@ -107,25 +155,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   if (dom->n != n || dom->m != m)
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
-  for (size_t k = 0; k < (size_t)n * m; k++) {
-    hashset_init(&c->Q_ij[k]);
-  }
-  size_t ntimesQ = (size_t)n * Q;
-  memset(c->indeg, 0, ntimesQ * sizeof *c->indeg);
-  memset(c->outdeg, 0, ntimesQ * sizeof *c->outdeg);
-  memset(c->mark, 0, (size_t)Q * sizeof *c->mark);
-
-  for (int i = 0; i <= n; ++i) {
-    c->N[i].states = NULL;
-    c->N[i].len = 0;
-    c->N[i].cap = 0;
-  }
-
-  for (size_t i = 0; i < ntimesQ; i++) {
-    c->inarcs[i] = NULL;
-    c->outarcs[i] = NULL;
-  }
-
+  inc_clear(c);
   /* forward: N_0 = {q0}; N_{i+1} = stati raggiunti da N_i con valori in D_i */
   stateset_add(&c->N[0], M->q0);
   unsigned int generation = 1;
@@ -146,7 +176,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
         }
       }
     }
-    next_generation(&c->mark, Q, &generation);
+    next_generation(c->mark, Q, &generation);
   }
 
   /* backward: */
@@ -202,74 +232,10 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   return domains_has_empty(dom) ? REG_FAIL : REG_OK;
 }  // end
 
-static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
-  Ctx *c = p;
-  const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
-
-  size_t out_idx = (size_t)i * Q + qk;
-  --c->indeg[out_idx];
-  if (c->indeg[out_idx] == 0 && i < dom->n) {
-    Arc *outarc_ik = c->outarcs[out_idx];
-    while (outarc_ik) {
-      Arc *next_node = outarc_ik->next;
-      int vj = outarc_ik->vj;
-      int ql = DFA_NEXT(M, qk, vj);
-      size_t in_idx = (size_t)(i + 1) * Q + ql;
-      Arc *in = outarc_ik->twin;
-      assert(in != NULL && in->twin == outarc_ik);
-
-      unlink_arc(&c->inarcs[in_idx], in);
-      unlink_arc(&c->outarcs[out_idx], outarc_ik);
-      HashSet *Qij_set = outarc_ik->Q_ij;
-      free(in);
-      free(outarc_ik);
-      outarc_ik = next_node;
-      hashset_remove(Qij_set, qk);
-      if (Qij_set->len == 0) {
-        DOM(dom, i, vj) = 0;
-      }
-      decrement_indeg(c, dom, i + 1, ql);
-    }
-    free(outarc_ik);
-  }
-}
-
-static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
-  Ctx *c = p;
-  const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
-
-  size_t in_idx = (size_t)i * Q + qk;
-  --c->outdeg[in_idx];
-  if (c->outdeg[in_idx] == 0 && i > 0) {
-    Arc *inarc_ik = c->inarcs[in_idx];
-    while (inarc_ik) {
-      Arc *next_node = inarc_ik->next;
-      int vj = inarc_ik->vj;
-      int ql = inarc_ik->q_src;
-      size_t out_idx = (size_t)(i - 1) * Q + ql;
-      Arc *out = inarc_ik->twin;
-      assert(out != NULL && out->twin == inarc_ik);
-
-      unlink_arc(&c->outarcs[out_idx], out);
-      unlink_arc(&c->inarcs[in_idx], inarc_ik);
-      HashSet *Qiminus1j_set = out->Q_ij;
-      free(inarc_ik);
-      free(out);
-      inarc_ik = next_node;
-      hashset_remove(Qiminus1j_set, ql);
-      if (Qiminus1j_set->len == 0) {
-        DOM(dom, i - 1, vj) = 0;
-      }
-      decrement_outdeg(c, dom, i - 1, ql);
-    }
-    free(inarc_ik);
-  }
+static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
+  DOM(dom, i, j) = 0;
+  propagate(p, dom, i, j);
+  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
 }
 
 static void propagate(void *p, Domains *dom, int i, int j) {
@@ -309,43 +275,72 @@ static void propagate(void *p, Domains *dom, int i, int j) {
   hashset_free(Qij_set);
 }
 
-static void unlink_arc(Arc **head, Arc *a) {
-  if (a->prev != NULL)
-    a->prev->next = a->next;
-  else
-    *head = a->next;
+static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
+  Ctx *c = p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
-  if (a->next != NULL) a->next->prev = a->prev;
+  size_t out_idx = (size_t)i * Q + qk;
+  --c->indeg[out_idx];
+  if (c->indeg[out_idx] == 0 && i < dom->n) {
+    Arc *outarc_ik = c->outarcs[out_idx];
+    while (outarc_ik) {
+      Arc *next_node = outarc_ik->next;
+      int vj = outarc_ik->vj;
+      int ql = DFA_NEXT(M, qk, vj);
+      size_t in_idx = (size_t)(i + 1) * Q + ql;
+      Arc *in = outarc_ik->twin;
+      assert(in != NULL && in->twin == outarc_ik);
 
-  a->next = NULL;
-  a->prev = NULL;
-}
-
-static void next_generation(unsigned int *mark, const int Q,
-                            unsigned int *generation) {
-  if (*generation == UINT_MAX) {
-    memset(mark, 0, Q * sizeof *mark);
-    *generation = 1;
-  } else {
-    ++(*generation);
+      unlink_arc(&c->inarcs[in_idx], in);
+      unlink_arc(&c->outarcs[out_idx], outarc_ik);
+      HashSet *Qij_set = outarc_ik->Q_ij;
+      free(in);
+      free(outarc_ik);
+      outarc_ik = next_node;
+      hashset_remove(Qij_set, qk);
+      if (Qij_set->len == 0) {
+        DOM(dom, i, vj) = 0;
+      }
+      decrement_indeg(c, dom, i + 1, ql);
+    }
   }
 }
 
-void insert_head(Arc **head, Arc *a) {
-  a->prev = NULL;
-  a->next = *head;
+static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
+  Ctx *c = p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
-  if (*head != NULL) {
-    (*head)->prev = a;
+  size_t in_idx = (size_t)i * Q + qk;
+  --c->outdeg[in_idx];
+  if (c->outdeg[in_idx] == 0 && i > 0) {
+    Arc *inarc_ik = c->inarcs[in_idx];
+    while (inarc_ik) {
+      Arc *next_node = inarc_ik->next;
+      int vj = inarc_ik->vj;
+      int ql = inarc_ik->q_src;
+      size_t out_idx = (size_t)(i - 1) * Q + ql;
+      Arc *out = inarc_ik->twin;
+      assert(out != NULL && out->twin == inarc_ik);
+
+      unlink_arc(&c->outarcs[out_idx], out);
+      unlink_arc(&c->inarcs[in_idx], inarc_ik);
+      HashSet *Qiminus1j_set = out->Q_ij;
+      free(inarc_ik);
+      free(out);
+      inarc_ik = next_node;
+      hashset_remove(Qiminus1j_set, ql);
+      if (Qiminus1j_set->len == 0) {
+        DOM(dom, i - 1, vj) = 0;
+      }
+      decrement_outdeg(c, dom, i - 1, ql);
+    }
   }
-
-  *head = a;
-}
-
-static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
-  DOM(dom, i, j) = 0;
-  propagate(p, dom, i, j);
-  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
 }
 
 const RegularImpl regular_incremental = {

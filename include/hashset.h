@@ -1,10 +1,12 @@
 #ifndef HASHSET_H
 #define HASHSET_H
-
+#include <assert.h>
 #include <stdbool.h>
 #include <stddef.h>
 
 typedef enum { EMPTY, OCCUPIED, DELETED } SlotState;
+
+_Static_assert(EMPTY == 0);
 
 typedef struct {
   int key;
