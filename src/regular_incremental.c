@@ -145,10 +145,8 @@ static void next_generation(unsigned int *mark, const int Q,
 
 static bool arc_reserve(Ctx *c, size_t needed) {
   void *data = c->arcs;
-
   if (!array_reserve(&data, &c->cap_arcs, needed, sizeof *c->arcs))
     return false;
-
   c->arcs = data;
   return true;
 }
@@ -300,9 +298,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
 static void propagate(void *p, Domains *dom, int i, int j) {
   Ctx *c = p;
   const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+  const int m = M->nsyms, Q = M->nstates;
 
   size_t Qij_idx = (size_t)i * m + j;
   ArcList *Qij = &c->Q_ij[Qij_idx];
@@ -330,6 +326,9 @@ static void propagate(void *p, Domains *dom, int i, int j) {
 
 static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
   Ctx *c = p;
+  if (dom->n != c->n || dom->m != c->dfa->nsyms)
+    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+
   if (remove_dom_value(c, dom, i, j)) propagate(c, dom, i, j);
   return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -337,9 +336,7 @@ static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
 static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
   Ctx *c = p;
   const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+  const int m = M->nsyms, Q = M->nstates;
 
   size_t out_idx = (size_t)i * Q + qk;
   if (c->inarcs[out_idx].len == 0 && i < dom->n) {
@@ -369,9 +366,7 @@ static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
 static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
   Ctx *c = p;
   const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+  const int m = M->nsyms, Q = M->nstates;
 
   size_t in_idx = (size_t)i * Q + qk;
   if (c->outarcs[in_idx].len == 0 && i > 0) {

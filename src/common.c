@@ -18,10 +18,10 @@ void *xrealloc(void *ptr, size_t bytes) {
   return p;
 }
 
-void *array_reserve(void *data, size_t *cap, size_t needed, size_t elem_size) {
-  if (needed <= *cap) return data;
+bool array_reserve(void **data, size_t *cap, size_t needed, size_t elem_size) {
+  if (needed <= *cap) return true;
 
-  if (elem_size == 0 || needed > SIZE_MAX / elem_size) return NULL;
+  if (elem_size == 0 || needed > SIZE_MAX / elem_size) return false;
 
   size_t new_cap = *cap ? *cap : 64;
 
@@ -33,10 +33,10 @@ void *array_reserve(void *data, size_t *cap, size_t needed, size_t elem_size) {
     new_cap *= 2;
   }
 
-  if (new_cap > SIZE_MAX / elem_size) return NULL;
+  if (new_cap > SIZE_MAX / elem_size) return false;
 
-  void *tmp = xrealloc(data, new_cap * elem_size);
+  *data = xrealloc(*data, new_cap * elem_size);
 
   *cap = new_cap;
-  return tmp;
+  return true;
 }
