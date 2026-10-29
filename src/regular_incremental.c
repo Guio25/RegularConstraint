@@ -51,6 +51,8 @@ typedef struct {
 typedef struct {
   const Dfa *dfa;
   int n;
+  size_t *domsize;         /* numero di valori presenti in dom[i] */
+  size_t empty_domains;    /* numero di domini vuoti */
   unsigned char *n_member; /* (n + 1) * Q */
   StateSet *N;             /* n+1 insiemi di stati */
   unsigned int *mark;      /* nstates marcature temporanee */
@@ -121,6 +123,19 @@ static void arc_free_pair(Arc *a) {
   free(twin);
 }
 
+static bool remove_dom_value(Ctx *c, Domains *dom, int i, int j) {
+  if (!DOM(dom, i, j)) return false;
+
+  DOM(dom, i, j) = 0;
+
+  assert(c->domsize[i] > 0);
+  --c->domsize[i];
+
+  if (c->domsize[i] == 0) ++c->empty_domains;
+
+  return true;
+}
+
 static void inc_clear(Ctx *c) {
   if (c == NULL) return;
 
@@ -182,6 +197,8 @@ static void *inc_create(const Dfa *dfa, int n) {
   Ctx *c = xmalloc(sizeof(*c));
   c->dfa = dfa;
   c->n = n;
+  c->domsize = xcalloc((size_t)n, sizeof *c->domsize);
+  c->empty_domains = 0;
   c->N = xcalloc(n + 1, sizeof *c->N);
   c->n_member = xcalloc((size_t)(n + 1) * dfa->nstates, sizeof *c->n_member);
   c->mark = xcalloc(dfa->nstates, sizeof *c->mark);
@@ -217,6 +234,19 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   const int n = c->n, m = M->nsyms, Q = M->nstates;
   if (dom->n != n || dom->m != m)
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
+
+  c->empty_domains = 0;
+
+  /* n*m iterations */
+  for (int i = 0; i < n; ++i) {
+    c->domsize[i] = 0;
+
+    for (int j = 0; j < m; ++j) {
+      if (DOM(dom, i, j)) ++c->domsize[i];
+    }
+
+    if (c->domsize[i] == 0) ++c->empty_domains;
+  }
 
   inc_clear(c);
   /* forward: N_0 = {q0}; N_{i+1} = stati raggiunti da N_i con valori in D_i
@@ -291,7 +321,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
         }
         a = next;
       }
-      if (Qij->len == 0) DOM(dom, i, j) = 0;
+      if (Qij->len == 0) remove_dom_value(c, dom, i, j);
     }
     StateSet *N_i = &c->N[i];
     size_t k = 0;
@@ -308,13 +338,13 @@ static RegStatus inc_filter(void *p, Domains *dom) {
     }
     next_generation(c->mark, Q, &generation);
   }
-  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
-}  // end
+  return c->empty_domains > 0 ? REG_FAIL : REG_OK;
+}
 
 static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
-  DOM(dom, i, j) = 0;
-  propagate(p, dom, i, j);
-  return domains_has_empty(dom) ? REG_FAIL : REG_OK;
+  Ctx *c = p;
+  if (remove_dom_value(c, dom, i, j)) propagate(c, dom, i, j);
+  return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
 static void propagate(void *p, Domains *dom, int i, int j) {
