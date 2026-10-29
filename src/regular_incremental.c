@@ -1,6 +1,9 @@
 #include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "regular.h"
@@ -163,11 +166,11 @@ static bool arc_reserve(Ctx *c, size_t needed) {
 }
 
 static bool arc_alloc(Ctx *c, ArcId *result) {
-  if (c->narcs >= SIZE_MAX - 2) return false;
+  if (c->narcs > SIZE_MAX - 2) return false;
 
   if (!arc_reserve(c, c->narcs + 2)) return false;
 
-  ArcId id = (ArcId)(++c->narcs);
+  ArcId id = ++c->narcs;
 
   memset(&c->arcs[id], 0, sizeof(Arc));
 
@@ -271,8 +274,10 @@ static RegStatus inc_filter(void *p, Domains *dom) {
 
   /* backward: */
   free(c->mark);
+  c->mark = NULL;
   for (int i = 0; i <= n; ++i) stateset_free(&c->N[i]);
   free(c->N);
+  c->N = NULL;
   for (int i = n - 1; i >= 0; i--) {
     memset(&c->alive[(size_t)i * Q], 0, (size_t)Q * sizeof *c->alive);
     for (int j = 0; j < m; j++) {
