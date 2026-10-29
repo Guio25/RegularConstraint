@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "common.h"
 #include "regular.h"
 #include "stateset.h"
 
@@ -115,6 +116,8 @@ static void inc_clear(Ctx *c) {
   const int Q = c->dfa->nstates;
   const int m = c->dfa->nsyms;
 
+  c->narcs = 0;
+
   if (c->outarcs != NULL) {
     memset(c->outarcs, 0, (size_t)n * Q * sizeof(*c->outarcs));
   }
@@ -141,27 +144,12 @@ static void next_generation(unsigned int *mark, const int Q,
 }
 
 static bool arc_reserve(Ctx *c, size_t needed) {
-  if (needed <= c->cap_arcs) return true;
+  void *data = c->arcs;
 
-  if (needed > SIZE_MAX / sizeof *c->arcs) return false;
+  if (!array_reserve(&data, &c->cap_arcs, needed, sizeof *c->arcs))
+    return false;
 
-  size_t new_cap = c->cap_arcs ? c->cap_arcs : 64;
-
-  while (new_cap < needed) {
-    if (new_cap > SIZE_MAX / 2) {
-      new_cap = needed;
-      break;
-    }
-    new_cap *= 2;
-  }
-
-  if (new_cap > SIZE_MAX / sizeof *c->arcs) return false;
-
-  Arc *tmp = realloc(c->arcs, new_cap * sizeof *tmp);
-  if (!tmp) return false;
-
-  c->arcs = tmp;
-  c->cap_arcs = new_cap;
+  c->arcs = data;
   return true;
 }
 
@@ -256,7 +244,6 @@ static RegStatus inc_filter(void *p, Domains *dom) {
             c->alive[(size_t)(i + 1) * Q + qi_deltakj] = 1;
           }
           ArcId arc_id;
-
           if (!arc_alloc(c, &arc_id))
             DIE("allocazione arco rappresentante stato partenza %d e simbolo "
                 "%d fallita",

@@ -3,9 +3,9 @@
  * potranno includerli senza problemi. */
 #ifndef COMMON_H
 #define COMMON_H
-
-#include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -16,16 +16,19 @@ extern "C" {
 #define UNDEF (-1) /* transizione non definita in delta */
 
 /* Termina con messaggio (file:riga). Uso: DIE("errore %d", x); */
-#define DIE(...)                                                  \
-    do {                                                          \
-        fprintf(stderr, "%s:%d: ", __FILE__, __LINE__);           \
-        fprintf(stderr, __VA_ARGS__);                             \
-        fputc('\n', stderr);                                      \
-        exit(EXIT_FAILURE);                                       \
-    } while (0)
+#define DIE(...)                                    \
+  do {                                              \
+    fprintf(stderr, "%s:%d: ", __FILE__, __LINE__); \
+    fprintf(stderr, __VA_ARGS__);                   \
+    fputc('\n', stderr);                            \
+    exit(EXIT_FAILURE);                             \
+  } while (0)
 
 void *xmalloc(size_t bytes);
 void *xcalloc(size_t count, size_t size);
+void *realloc(void *ptr, size_t bytes);
+
+bool array_reserve(void **data, size_t *cap, size_t needed, size_t elem_size);
 
 #ifdef __cplusplus
 }
