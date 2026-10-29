@@ -1,6 +1,10 @@
 #include "stateset.h"
 
-static void stateset_add(StateSet *s, int q) {
+#include <stdlib.h>
+
+#include "common.h"
+
+void stateset_add(StateSet *s, int q) {
   if (s->len == s->cap) {
     size_t newcap = s->cap == 0 ? 1 : s->cap * 2;
 
@@ -14,7 +18,7 @@ static void stateset_add(StateSet *s, int q) {
   s->states[s->len++] = q;
 }
 
-static void stateset_free(StateSet *s) {
+void stateset_free(StateSet *s) {
   free(s->states);
   s->states = NULL;
   s->len = 0;

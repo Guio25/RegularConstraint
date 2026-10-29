@@ -1,28 +1,3 @@
-/* regular_incremental.c - TODO (giorni 3-4): Alg. 1-4 del paper con strutture
- * incrementali.
- *
- * Finche' create() restituisce NULL l'implementazione viene saltata da test e
- * bench.
- *
- * Strutture dati suggerite (vedi paper, sez. 3):
- *   - Qsup[i][j]  : insieme degli stati k con arco (k -> delta(k,j)) al layer i
- * (n*m insiemi)
- *   - indeg[i][k] : grado entrante del nodo q_k al layer i   (i = 1..n)
- *   - outdeg[i][k]: grado uscente   del nodo q_k al layer i   (i = 0..n-1)
- *   - inarcs / outarcs: liste per nodo (o array dinamici); ogni arco e' (i, k,
- * j), la destinazione e' DFA_NEXT(M,k,j), quindi basta memorizzare (k,j).
- *   - trail per il ripristino in backtracking (se vuoi supportare il "undo").
- *
- * Passi:
- *   1. filter(): costruire il grafo come regular_recompute, ma salvando archi e
- * gradi.
- *   2. remove_value(i,j): propagate(i,j) = Alg. 2; poi decrement_outdeg /
- * decrement_indeg (Alg. 3-4) rimuovono a cascata archi e valori; ogni volta che
- * Qsup[i][j] diventa vuoto -> DOM(dom,i,j)=0 e, se un dominio si svuota,
- * REG_FAIL.
- *
- * Controllo di correttezza: gli stessi test di test_regular.c (confronto con
- * oracolo e CPU). */
 #include <assert.h>
 #include <limits.h>
 #include <stdbool.h>
@@ -32,19 +7,18 @@
 #include "stateset.h"
 
 typedef struct Arc Arc;
+typedef size_t ArcId;
 
 struct Arc {
   int vj;
   int q_src;
-  Arc *twin;
-
-  Arc *out_prev, *out_next;
-  Arc *in_prev, *in_next;
-  Arc *qij_prev, *qij_next;
+  ArcId out_prev, out_next;
+  ArcId in_prev, in_next;
+  ArcId qij_prev, qij_next;
 };
 
 typedef struct {
-  Arc *head;
+  ArcId head;
   size_t len;
 } ArcList;
 
@@ -56,71 +30,66 @@ typedef struct {
   uint8_t *alive;       /* (n + 1) * Q */
   StateSet *N;          /* n+1 insiemi di stati */
   unsigned int *mark;   /* nstates marcature temporanee */
-  ArcList *Q_ij;        /* n*m (dove m = dfa->nsyms)*/
-  ArcList *inarcs;      /* n+1*|Q| (dove |Q| = dfa->nstates) */
-  ArcList *outarcs;     /* n*|Q| */
-  int *indeg;           /* n+1*|Q| */
-  int *outdeg;          /* n*|Q| */
+  Arc *arcs;
+  size_t narcs;
+  size_t cap_arcs;
+
+  ArcList *Q_ij;    /* n*m (dove m = dfa->nsyms)*/
+  ArcList *inarcs;  /* n+1*|Q| (dove |Q| = dfa->nstates) */
+  ArcList *outarcs; /* n*|Q| */
 } Ctx;
 
-#define ARC_LIST_INSERT_IMPL(list, a, prev_field, next_field) \
-  do {                                                        \
-    (a)->prev_field = NULL;                                   \
-    (a)->next_field = (list)->head;                           \
-    if ((list)->head != NULL) (list)->head->prev_field = (a); \
-    (list)->head = (a);                                       \
-    (list)->len++;                                            \
+static void decrement_outdeg(void *p, Domains *dom, int i, int qk);
+static void decrement_indeg(void *p, Domains *dom, int i, int qk);
+
+#define ARC_LIST_INSERT_IMPL(c, list, a, id, prev_field, next_field)  \
+  do {                                                                \
+    (a)->prev_field = 0;                                              \
+    (a)->next_field = (list)->head;                                   \
+    if ((list)->head != 0) (c)->arcs[(list)->head].prev_field = (id); \
+    (list)->head = (id);                                              \
+    (list)->len++;                                                    \
   } while (0)
 
-static void qij_insert(ArcList *list, Arc *a) {
-  ARC_LIST_INSERT_IMPL(list, a, qij_prev, qij_next);
+static void qij_insert(Ctx *c, ArcList *list, Arc *a, ArcId id) {
+  ARC_LIST_INSERT_IMPL(c, list, a, id, qij_prev, qij_next);
 }
 
-static void inarc_insert(ArcList *list, Arc *a) {
-  ARC_LIST_INSERT_IMPL(list, a, in_prev, in_next);
+static void inarc_insert(Ctx *c, ArcList *list, Arc *a, ArcId id) {
+  ARC_LIST_INSERT_IMPL(c, list, a, id, in_prev, in_next);
 }
 
-static void outarc_insert(ArcList *list, Arc *a) {
-  ARC_LIST_INSERT_IMPL(list, a, out_prev, out_next);
+static void outarc_insert(Ctx *c, ArcList *list, Arc *a, ArcId id) {
+  ARC_LIST_INSERT_IMPL(c, list, a, id, out_prev, out_next);
 }
 
-#define ARC_LIST_REMOVE_IMPL(list, a, prev_field, next_field) \
-  do {                                                        \
-    if ((a)->prev_field != NULL)                              \
-      (a)->prev_field->next_field = (a)->next_field;          \
-    else                                                      \
-      (list)->head = (a)->next_field;                         \
-                                                              \
-    if ((a)->next_field != NULL)                              \
-      (a)->next_field->prev_field = (a)->prev_field;          \
-                                                              \
-    (a)->prev_field = NULL;                                   \
-    (a)->next_field = NULL;                                   \
-    (list)->len--;                                            \
+#define ARC_LIST_REMOVE_IMPL(c, list, a, prev_field, next_field) \
+  do {                                                           \
+    ArcId prev = (a)->prev_field;                                \
+    ArcId next = (a)->next_field;                                \
+                                                                 \
+    if (prev != 0)                                               \
+      (c)->arcs[prev].next_field = next;                         \
+    else                                                         \
+      (list)->head = next;                                       \
+                                                                 \
+    if (next != 0) (c)->arcs[next].prev_field = prev;            \
+                                                                 \
+    (a)->prev_field = 0;                                         \
+    (a)->next_field = 0;                                         \
+    (list)->len--;                                               \
   } while (0)
 
-static void outarc_remove(ArcList *list, Arc *a) {
-  ARC_LIST_REMOVE_IMPL(list, a, out_prev, out_next);
+static void qij_remove(Ctx *c, ArcList *list, Arc *a) {
+  ARC_LIST_REMOVE_IMPL(c, list, a, qij_prev, qij_next);
 }
 
-static void inarc_remove(ArcList *list, Arc *a) {
-  ARC_LIST_REMOVE_IMPL(list, a, in_prev, in_next);
+static void inarc_remove(Ctx *c, ArcList *list, Arc *a) {
+  ARC_LIST_REMOVE_IMPL(c, list, a, in_prev, in_next);
 }
 
-static void qij_remove(ArcList *list, Arc *a) {
-  ARC_LIST_REMOVE_IMPL(list, a, qij_prev, qij_next);
-}
-static void arc_free_pair(Arc *a) {
-  if (a == NULL) return;
-
-  Arc *twin = a->twin;
-
-  a->twin = NULL;
-
-  if (twin != NULL) twin->twin = NULL;
-
-  free(a);
-  free(twin);
+static void outarc_remove(Ctx *c, ArcList *list, Arc *a) {
+  ARC_LIST_REMOVE_IMPL(c, list, a, out_prev, out_next);
 }
 
 static bool remove_dom_value(Ctx *c, Domains *dom, int i, int j) {
@@ -144,31 +113,13 @@ static void inc_clear(Ctx *c) {
   const int m = c->dfa->nsyms;
 
   if (c->outarcs != NULL) {
-    for (size_t idx = 0; idx < (size_t)n * Q; ++idx) {
-      Arc *a = c->outarcs[idx].head;
-
-      while (a != NULL) {
-        Arc *next = a->out_next;
-        arc_free_pair(a);
-        a = next;
-      }
-
-      c->outarcs[idx].head = NULL;
-      c->outarcs[idx].len = 0;
-    }
+    memset(c->outarcs, 0, (size_t)n * Q * sizeof(*c->outarcs));
   }
-
   if (c->inarcs != NULL) {
     memset(c->inarcs, 0, (size_t)(n + 1) * Q * sizeof(*c->inarcs));
   }
   if (c->Q_ij != NULL) {
     memset(c->Q_ij, 0, (size_t)n * m * sizeof(*c->Q_ij));
-  }
-  if (c->indeg != NULL) {
-    memset(c->indeg, 0, (size_t)(n + 1) * Q * sizeof(*c->indeg));
-  }
-  if (c->outdeg != NULL) {
-    memset(c->outdeg, 0, (size_t)n * Q * sizeof(*c->outdeg));
   }
   if (c->alive != NULL) {
     memset(c->alive, 0,
@@ -186,10 +137,53 @@ static void next_generation(unsigned int *mark, const int Q,
   }
 }
 
+static bool arc_reserve(Ctx *c, size_t needed) {
+  if (needed <= c->cap_arcs) return true;
+
+  if (needed > SIZE_MAX / sizeof *c->arcs) return false;
+
+  size_t new_cap = c->cap_arcs ? c->cap_arcs : 64;
+
+  while (new_cap < needed) {
+    if (new_cap > SIZE_MAX / 2) {
+      new_cap = needed;
+      break;
+    }
+    new_cap *= 2;
+  }
+
+  if (new_cap > SIZE_MAX / sizeof *c->arcs) return false;
+
+  Arc *tmp = realloc(c->arcs, new_cap * sizeof *tmp);
+  if (!tmp) return false;
+
+  c->arcs = tmp;
+  c->cap_arcs = new_cap;
+  return true;
+}
+
+static bool arc_alloc(Ctx *c, ArcId *result) {
+  if (c->narcs >= SIZE_MAX - 2) return false;
+
+  if (!arc_reserve(c, c->narcs + 2)) return false;
+
+  ArcId id = (ArcId)(++c->narcs);
+
+  memset(&c->arcs[id], 0, sizeof(Arc));
+
+  *result = id;
+  return true;
+}
+
 static void *inc_create(const Dfa *dfa, int n) {
   Ctx *c = xmalloc(sizeof(*c));
+  c->arcs = NULL;
+  c->narcs = 0;
+  c->cap_arcs = 0;
   c->dfa = dfa;
   c->n = n;
+  c->mark = NULL;
+  c->N = NULL;
   c->domsize = xcalloc((size_t)n, sizeof *c->domsize);
   c->empty_domains = 0;
   c->alive = xcalloc((size_t)(n + 1) * dfa->nstates, sizeof *c->alive);
@@ -198,8 +192,6 @@ static void *inc_create(const Dfa *dfa, int n) {
   size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
   c->inarcs = xcalloc(nplus1timesQ, sizeof *c->inarcs);
   c->outarcs = xcalloc(ntimesQ, sizeof *c->outarcs);
-  c->indeg = xcalloc(nplus1timesQ, sizeof *c->indeg);
-  c->outdeg = xcalloc(ntimesQ, sizeof *c->outdeg);
   return c;
 }
 
@@ -212,8 +204,9 @@ static void inc_destroy(void *p) {
   free(c->Q_ij);
   free(c->inarcs);
   free(c->outarcs);
-  free(c->indeg);
-  free(c->outdeg);
+  free(c->arcs);
+  free(c->domsize);
+  free(c->alive);
   free(c);
 }
 
@@ -249,7 +242,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   for (int i = 0; i < n; i++) {
     for (int j = 0; j < m; j++) {
       if (!DOM(dom, i, j)) continue;
-      for (int k = 0; k < c->N[i].len; k++) {
+      for (size_t k = 0; k < c->N[i].len; k++) {
         int qk = c->N[i].states[k];
         int qi_deltakj = DFA_NEXT(M, qk, j);
         if (qi_deltakj != UNDEF) {
@@ -259,18 +252,17 @@ static RegStatus inc_filter(void *p, Domains *dom) {
             stateset_add(&c->N[i + 1], qi_deltakj);
             c->alive[(size_t)(i + 1) * Q + qi_deltakj] = 1;
           }
-          Arc *arc_qkj = xcalloc(1, sizeof *arc_qkj);
+          ArcId arc_id;
+
+          if (!arc_alloc(c, &arc_id))
+            DIE("allocazione arco rappresentante stato partenza %d e simbolo "
+                "%d fallita",
+                qk, j);
+          Arc *arc_qkj = &c->arcs[arc_id];
           arc_qkj->vj = j;
           arc_qkj->q_src = qk;
-          arc_qkj->twin = NULL;
-          arc_qkj->out_prev = NULL;
-          arc_qkj->out_next = NULL;
-          arc_qkj->in_prev = NULL;
-          arc_qkj->in_next = NULL;
-          arc_qkj->qij_prev = NULL;
-          arc_qkj->qij_next = NULL;
           ArcList *Q_ij = &c->Q_ij[(size_t)i * m + j];
-          qij_insert(Q_ij, arc_qkj);
+          qij_insert(c, Q_ij, arc_qkj, arc_id);
         }
       }
     }
@@ -287,42 +279,29 @@ static RegStatus inc_filter(void *p, Domains *dom) {
       if (!DOM(dom, i, j)) continue;
       size_t Qij_idx = (size_t)i * m + j;
       ArcList *Qij = &c->Q_ij[Qij_idx];
-      Arc *a = Qij->head;
-      while (a) {
-        Arc *next = a->qij_next;
+      ArcId id = Qij->head;
+      while (id != 0) {
+        Arc *a = &c->arcs[id];
+        ArcId next = a->qij_next;
         int qk = a->q_src;
         int nk = DFA_NEXT(M, qk, j);
         assert(nk != UNDEF);
         if (c->alive[(size_t)(i + 1) * Q + nk]) {
           size_t in_idx = (size_t)(i + 1) * Q + nk;
           size_t out_idx = (size_t)i * Q + qk;
-          Arc *in_a = xcalloc(1, sizeof *in_a);
-          in_a->vj = a->vj;
-          a->twin = in_a;
-          in_a->twin = a;
-          in_a->q_src = a->q_src;
 
-          outarc_insert(&c->outarcs[out_idx], a);
-          inarc_insert(&c->inarcs[in_idx], in_a);
+          outarc_insert(c, &c->outarcs[out_idx], a, id);
+          inarc_insert(c, &c->inarcs[in_idx], a, id);
 
-          ++c->outdeg[out_idx];
-          ++c->indeg[in_idx];
           c->alive[(size_t)i * Q + qk] = 1;
         } else {
-          qij_remove(Qij, a);
-          free(a);
+          qij_remove(c, Qij, a);
         }
-        a = next;
+        id = next;
       }
       if (Qij->len == 0) remove_dom_value(c, dom, i, j);
     }
   }
-  return c->empty_domains > 0 ? REG_FAIL : REG_OK;
-}
-
-static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
-  Ctx *c = p;
-  if (remove_dom_value(c, dom, i, j)) propagate(c, dom, i, j);
   return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
@@ -335,9 +314,10 @@ static void propagate(void *p, Domains *dom, int i, int j) {
 
   size_t Qij_idx = (size_t)i * m + j;
   ArcList *Qij = &c->Q_ij[Qij_idx];
-  Arc *a = Qij->head;
-  while (a) {
-    Arc *next = a->qij_next;
+  ArcId id = Qij->head;
+  while (id != 0) {
+    Arc *a = &c->arcs[id];
+    ArcId next = a->qij_next;
     int qk = a->q_src;
     int nk = DFA_NEXT(M, qk, j);
     assert(nk != UNDEF);
@@ -345,19 +325,21 @@ static void propagate(void *p, Domains *dom, int i, int j) {
     size_t out_idx = (size_t)i * Q + qk;
     size_t in_idx = (size_t)(i + 1) * Q + nk;
 
-    Arc *in_a = a->twin;
-    assert(in_a != NULL && in_a->twin == a);
-
-    outarc_remove(&c->outarcs[out_idx], a);
-    inarc_remove(&c->inarcs[in_idx], in_a);
-    qij_remove(Qij, a);
+    outarc_remove(c, &c->outarcs[out_idx], a);
+    inarc_remove(c, &c->inarcs[in_idx], a);
+    qij_remove(c, Qij, a);
 
     decrement_outdeg(c, dom, i, qk);
     decrement_indeg(c, dom, i + 1, nk);
 
-    arc_free_pair(a);
-    a = next;
+    id = next;
   }
+}
+
+static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
+  Ctx *c = p;
+  if (remove_dom_value(c, dom, i, j)) propagate(c, dom, i, j);
+  return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
 static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
@@ -368,26 +350,24 @@ static void decrement_indeg(void *p, Domains *dom, int i, int qk) {
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
   size_t out_idx = (size_t)i * Q + qk;
-  --c->indeg[out_idx];
-  if (c->indeg[out_idx] == 0 && i < dom->n) {
+  if (c->inarcs[out_idx].len == 0 && i < dom->n) {
     ArcList *outarc_ik = &c->outarcs[out_idx];
-    Arc *head = outarc_ik->head;
-    while (head) {
-      Arc *next_node = head->out_next;
-      int vj = head->vj;
+    ArcId id = outarc_ik->head;
+    while (id) {
+      Arc *a = &c->arcs[id];
+      ArcId next = a->out_next;
+      int vj = a->vj;
       int ql = DFA_NEXT(M, qk, vj);
       size_t in_idx = (size_t)(i + 1) * Q + ql;
-      Arc *in = head->twin;
-      assert(in != NULL && in->twin == head);
 
       ArcList *Q_ij = &c->Q_ij[(size_t)i * m + vj];
-      inarc_remove(&c->inarcs[in_idx], in);
-      outarc_remove(&c->outarcs[out_idx], head);
-      qij_remove(Q_ij, head);
+      inarc_remove(c, &c->inarcs[in_idx], a);
+      outarc_remove(c, &c->outarcs[out_idx], a);
+      qij_remove(c, Q_ij, a);
 
-      head = next_node;
+      id = next;
       if (Q_ij->len == 0) {
-        DOM(dom, i, vj) = 0;
+        remove_dom_value(c, dom, i, vj);
       }
       decrement_indeg(c, dom, i + 1, ql);
     }
@@ -402,26 +382,24 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
   size_t in_idx = (size_t)i * Q + qk;
-  --c->outdeg[in_idx];
-  if (c->outdeg[in_idx] == 0 && i > 0) {
+  if (c->outarcs[in_idx].len == 0 && i > 0) {
     ArcList *inarc_ik = &c->inarcs[in_idx];
-    Arc *head = inarc_ik->head;
-    while (head) {
-      Arc *next_node = head->in_next;
-      int vj = head->vj;
-      int ql = head->q_src;
+    ArcId id = inarc_ik->head;
+    while (id != 0) {
+      Arc *a = &c->arcs[id];
+      ArcId next = a->in_next;
+      int vj = a->vj;
+      int ql = a->q_src;
       size_t out_idx = (size_t)(i - 1) * Q + ql;
-      Arc *out = head->twin;
-      assert(out != NULL && out->twin == head);
 
       ArcList *Q_iminus1j = &c->Q_ij[(size_t)(i - 1) * m + vj];
-      inarc_remove(&c->inarcs[in_idx], head);
-      outarc_remove(&c->outarcs[out_idx], out);
-      qij_remove(Q_iminus1j, out);
+      inarc_remove(c, &c->inarcs[in_idx], a);
+      outarc_remove(c, &c->outarcs[out_idx], a);
+      qij_remove(c, Q_iminus1j, a);
 
-      head = next_node;
+      id = next;
       if (Q_iminus1j->len == 0) {
-        DOM(dom, i - 1, vj) = 0;
+        remove_dom_value(c, dom, i - 1, vj);
       }
       decrement_outdeg(c, dom, i - 1, ql);
     }
