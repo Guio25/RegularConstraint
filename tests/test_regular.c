@@ -1,0 +1,91 @@
+/* test_regular.c - correttezza: ogni implementazione deve coincidere con
+ * l'oracolo. La GAC ha un unico risultato, quindi il confronto e' bit a bit sui
+ * domini. */
+#include <string.h>
+
+#include "regular.h"
+
+static int failures = 0, checks = 0;
+#define CHECK(cond, ...)   \
+  do {                     \
+    checks++;              \
+    if (!(cond)) {         \
+      failures++;          \
+      printf("  FAIL: ");  \
+      printf(__VA_ARGS__); \
+      printf("\n");        \
+    }                      \
+  } while (0)
+
+static void test_paper_example(void) {
+  printf("[test] esempio 1 del paper\n");
+  Dfa *M = dfa_paper_example1();
+  int ok1[] = {0, 0, 1, 1, 0},
+      ok2[] = {2, 2, 2, 2, 2}; /* <a,a,b,b,a>, <c,c,c,c,c> */
+  int ko1[] = {0, 1, 1, 1, 2},
+      ko2[] = {0, 0, 1, 1, 1}; /* <a,b,b,b,c>, <a,a,b,b,b> */
+  CHECK(dfa_accepts(M, ok1, 5), "aabba deve essere accettata");
+  CHECK(dfa_accepts(M, ok2, 5), "ccccc deve essere accettata");
+  CHECK(!dfa_accepts(M, ko1, 5), "abbbc deve essere rifiutata");
+  CHECK(!dfa_accepts(M, ko2, 5), "aabbb deve essere rifiutata");
+  dfa_free(M);
+}
+
+static void test_impl_random(const RegularImpl *impl, int trials) {
+  printf("[test] %s: %d istanze casuali (filter + remove_value)\n", impl->name,
+         trials);
+  Rng rng;
+  rng_seed(&rng, 12345);
+  for (int t = 0; t < trials; t++) {
+    int Q = 1 + rng_int(&rng, 6), m = 2 + rng_int(&rng, 3),
+        n = 1 + rng_int(&rng, 6);
+    Dfa *M = dfa_random(Q, m, 0.3, 0.5, &rng);
+    Domains *D = domains_create(n, m);
+    domains_randomize(D, &rng, 0.75);
+
+    void *ctx = impl->create(M, n);
+    Domains *got = domains_clone(D), *want = domains_clone(D);
+    RegStatus sg = impl->filter(ctx, got), sw = brute_filter(M, want);
+    CHECK(sg == sw, "trial %d: stato diverso (impl=%d, oracolo=%d)", t, sg, sw);
+    if (sg == REG_OK && sw == REG_OK) {
+      CHECK(domains_equal(got, want), "trial %d: domini diversi dopo filter",
+            t);
+
+      /* rimuove valori a caso uno alla volta e ricontrolla ogni volta */
+      for (int step = 0; step < 4 && sw == REG_OK; step++) {
+        int i = rng_int(&rng, n), j = rng_int(&rng, m);
+        if (!DOM(got, i, j)) continue;
+        sg = impl->remove_value(ctx, got, i, j);
+        DOM(want, i, j) = 0;
+        sw = brute_filter(M, want);
+        CHECK(sg == sw, "trial %d step %d: stato diverso", t, step);
+        if (sg == REG_OK && sw == REG_OK)
+          CHECK(domains_equal(got, want), "trial %d step %d: domini diversi", t,
+                step);
+      }
+    }
+    impl->destroy(ctx);
+    domains_free(got);
+    domains_free(want);
+    domains_free(D);
+    dfa_free(M);
+  }
+}
+
+int main(void) {
+  test_paper_example();
+  for (int k = 0; REGULAR_IMPLS[k]; k++) {
+    const RegularImpl *impl = REGULAR_IMPLS[k];
+    Dfa *tmp = dfa_paper_example1();
+    void *probe = impl->create ? impl->create(tmp, 5) : NULL;
+    if (probe) impl->destroy(probe);
+    dfa_free(tmp);
+    if (!probe) {
+      printf("[skip] %s: non implementata\n", impl->name);
+      continue;
+    }
+    test_impl_random(impl, 3000);
+  }
+  printf("\n%d controlli, %d falliti\n", checks, failures);
+  return failures ? 1 : 0;
+}
