@@ -39,6 +39,9 @@ typedef struct RegularImpl {
   RegStatus (*remove_value)(void *ctx, Domains *dom, int i, int j);
 
   void (*destroy)(void *ctx);
+
+  void (*timer_start)(void);
+  double (*timer_end)(void);
 } RegularImpl;
 
 /* Registro di tutte le implementazioni, terminato da NULL (vedi

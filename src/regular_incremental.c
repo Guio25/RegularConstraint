@@ -9,6 +9,7 @@
 #include "common.h"
 #include "regular.h"
 #include "stateset.h"
+#include "timing.h"
 
 typedef struct Arc Arc;
 typedef size_t ArcId;
@@ -267,8 +268,8 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   for (int i = n - 1; i >= 0; i--) {
     size_t curr_base = (size_t)(i % 2) * Q;
     size_t next_base = (size_t)((i + 1) % 2) * Q;
-
     memset(&c->alive[curr_base], 0, (size_t)Q * sizeof *c->alive);
+
     for (int j = 0; j < m; j++) {
       if (!DOM(dom, i, j)) continue;
       size_t Qij_idx = (size_t)i * m + j;
@@ -397,5 +398,13 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
   }
 }
 
+static double t_start;
+
+static void cpu_timer_start(void) { t_start = now_sec(); }
+
+static double cpu_timer_end(void) { return now_sec() - t_start; }
+
 const RegularImpl regular_incremental = {
-    "cpu_incremental", inc_create, inc_filter, inc_remove_value, inc_destroy};
+    "cpu_incremental", inc_create,      inc_filter,    inc_remove_value,
+    inc_destroy,       cpu_timer_start, cpu_timer_end,
+};

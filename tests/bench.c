@@ -47,9 +47,11 @@ int main(int argc, char **argv) {
           unavailable = 1;
           break;
         }
-        double t0 = now_sec();
+        // double t0 = now_sec();
+        impl->timer_start();
         RegStatus st = impl->filter(ctx, D);
-        double dt = now_sec() - t0;
+        double dt = impl->timer_end();
+        // double dt = now_sec() - t0;
         if (st == REG_OK) {
           t_filter += dt; /* si contano solo le istanze valide */
           break;
