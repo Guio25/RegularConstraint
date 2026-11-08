@@ -93,11 +93,11 @@ static RegStatus rc_remove_value(void *p, Domains *dom, int i, int j) {
   return rc_filter(p, dom); /* nessun incrementale: si ricalcola tutto */
 }
 
-static double rc_t_start;
+static double t_start;
 
-static void rc_cpu_timer_start(void) { rc_t_start = now_sec(); }
+static void rc_cpu_timer_start(void) { t_start = now_sec(); }
 
-static double rc_cpu_timer_end(void) { return now_sec() - rc_t_start; }
+static double rc_cpu_timer_end(void) { return now_sec() - t_start; }
 
 const RegularImpl regular_recompute = {
     "cpu_recompute", rc_create,          rc_filter,        rc_remove_value,
