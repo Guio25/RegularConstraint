@@ -40,3 +40,10 @@ bool array_reserve(void **data, size_t *cap, size_t needed, size_t elem_size) {
   *cap = new_cap;
   return true;
 }
+
+bool checked_mul(size_t a, size_t b, size_t *result) {
+  if (b != 0 && a > SIZE_MAX / b) return false;
+
+  *result = a * b;
+  return true;
+}

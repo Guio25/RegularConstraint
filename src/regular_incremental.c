@@ -30,7 +30,7 @@ typedef struct {
 typedef struct {
   const Dfa *dfa;
   int n;
-  size_t *domsize;      /* numero di valori presenti in dom[i] */
+  int *domsize;         /* numero di valori presenti in dom[i] */
   size_t empty_domains; /* numero di domini vuoti */
   uint8_t *alive;       /* (n + 1) * Q */
   unsigned int *mark;   /* nstates marcature temporanee */
@@ -164,7 +164,7 @@ static bool arc_alloc(Ctx *c, ArcId *result) {
 }
 
 static void *inc_create(const Dfa *dfa, int n) {
-  Ctx *c = xmalloc(sizeof(*c));
+  Ctx *c = (Ctx *)xmalloc(sizeof(*c));
   c->arcs = NULL;
   c->narcs = 0;
   c->cap_arcs = 0;
@@ -202,7 +202,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   const Dfa *M = c->dfa;
   const int n = c->n, m = M->nsyms, Q = M->nstates;
   if (dom->n != n || dom->m != m)
-    DIE("rc_filter: dimensioni dominio/automa incoerenti");
+    DIE("inc_filter: dimensioni dominio/automa incoerenti");
 
   c->empty_domains = 0;
 

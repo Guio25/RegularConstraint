@@ -27,7 +27,7 @@ extern "C" {
 void *xmalloc(size_t bytes);
 void *xcalloc(size_t count, size_t size);
 void *realloc(void *ptr, size_t bytes);
-
+bool checked_mul(size_t a, size_t b, size_t *result);
 bool array_reserve(void **data, size_t *cap, size_t needed, size_t elem_size);
 
 #ifdef __cplusplus
