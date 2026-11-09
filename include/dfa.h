@@ -3,7 +3,7 @@
  * Stati: 0..nstates-1.  Simboli (valori): 0..nsyms-1.
  * delta e' una tabella piatta nstates*nsyms (row-major, simbolo piu' veloce):
  *     delta[k*nsyms + j] = stato di arrivo, oppure UNDEF.
- * Questo e' lo stesso layout che copieremo in constant memory sulla GPU. */
+ */
 #ifndef DFA_H
 #define DFA_H
 

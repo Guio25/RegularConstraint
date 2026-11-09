@@ -13,7 +13,6 @@
 #include <string.h>
 
 #include "regular.h"
-#include "timing.h"
 
 int main(int argc, char **argv) {
   int n = argc > 1 ? atoi(argv[1]) : 50;

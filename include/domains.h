@@ -22,13 +22,13 @@ typedef struct {
 
 #define DOM(D, i, j) ((D)->d[(size_t)(i) * (D)->m + (j)])
 
-Domains *domains_create(int n, int m); /* tutti i valori presenti */
+Domains *domains_create(int n, int m);
 void domains_free(Domains *D);
 Domains *domains_clone(const Domains *D);
 void domains_copy(Domains *dst, const Domains *src);
 int domains_equal(const Domains *A, const Domains *B);
-long domains_size(const Domains *D);     /* numero totale di valori presenti */
-int domains_has_empty(const Domains *D); /* 1 se qualche dominio e' vuoto */
+long domains_size(const Domains *D);
+int domains_has_empty(const Domains *D);
 
 /* Ogni valore resta con probabilita' p_keep; ogni dominio ha almeno un valore.
  */
