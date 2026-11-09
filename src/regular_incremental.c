@@ -11,6 +11,8 @@
 #include "stateset.h"
 #include "timing.h"
 
+#define CPU_ALIGNMENT ((size_t)_Alignof(max_align_t))
+
 typedef struct Arc Arc;
 typedef size_t ArcId;
 
@@ -39,6 +41,7 @@ typedef struct {
   ArcList *Q_ij;    /* n*m (dove m = dfa->nsyms)*/
   ArcList *inarcs;  /* n+1*|Q| (dove |Q| = dfa->nstates) */
   ArcList *outarcs; /* n*|Q| */
+  void *cpu_memory;
 } Ctx;
 
 static void decrement_outdeg(void *p, Domains *dom, int i, int qk);
@@ -139,34 +142,66 @@ static bool arc_alloc(Ctx *c, ArcId *result) {
 }
 
 static void *inc_create(const Dfa *dfa, int n) {
-  Ctx *c = (Ctx *)xmalloc(sizeof(*c));
+  const int Q = dfa->nstates;
+  const int m = dfa->nsyms;
+
+  Ctx *c = xcalloc(1, sizeof(*c));
+
+  c->dfa = dfa;
+  c->n = n;
+
   c->arcs = NULL;
   c->narcs = 0;
   c->cap_arcs = 0;
-  c->dfa = dfa;
-  c->n = n;
-  c->domsize = xcalloc((size_t)n, sizeof *c->domsize);
-  c->empty_domains = 0;
-  c->Q_ij = xcalloc((size_t)n * dfa->nsyms, sizeof *c->Q_ij);
-  size_t ntimesQ = (size_t)n * dfa->nstates;
-  size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
-  c->inarcs = xcalloc(nplus1timesQ, sizeof *c->inarcs);
-  c->outarcs = xcalloc(ntimesQ, sizeof *c->outarcs);
 
-  const int Q = c->dfa->nstates;
-  const int m = c->dfa->nsyms;
-  if (c->outarcs != NULL) {
-    memset(c->outarcs, 0, (size_t)n * Q * sizeof(*c->outarcs));
-  }
-  if (c->inarcs != NULL) {
-    memset(c->inarcs, 0, (size_t)(n + 1) * Q * sizeof(*c->inarcs));
-  }
-  if (c->Q_ij != NULL) {
-    memset(c->Q_ij, 0, (size_t)n * m * sizeof(*c->Q_ij));
-  }
-  if (c->domsize != NULL) {
-    memset(c->domsize, 0, (size_t)n);
-  }
+  c->empty_domains = 0;
+
+  size_t nQ;
+  size_t nm;
+  size_t nplus1Q;
+
+  if (!checked_mul_size(n, Q, &nQ) || !checked_mul_size(n, m, &nm) ||
+      !checked_mul_size(n + 1, Q, &nplus1Q))
+    DIE("overflow nel calcolo delle dimensioni degli array");
+
+  /*
+   * Calcolo della dimensione in byte di ciascuna regione.
+   */
+  size_t sz_domsize;
+  size_t sz_Qij;
+  size_t sz_inarcs;
+  size_t sz_outarcs;
+
+  if (!checked_mul_size(n, sizeof(*c->domsize), &sz_domsize) ||
+      !checked_mul_size(nm, sizeof(*c->Q_ij), &sz_Qij) ||
+      !checked_mul_size(nplus1Q, sizeof(*c->inarcs), &sz_inarcs) ||
+      !checked_mul_size(nQ, sizeof(*c->outarcs), &sz_outarcs))
+    DIE("overflow nel calcolo delle dimensioni in byte");
+
+  /*
+   * Costruzione del layout della memoria.
+   */
+  size_t offset = 0;
+
+  size_t off_domsize;
+  size_t off_Qij;
+  size_t off_inarcs;
+  size_t off_outarcs;
+
+  if (!reserve_region(&offset, sz_domsize, CPU_ALIGNMENT, &off_domsize) ||
+      !reserve_region(&offset, sz_Qij, CPU_ALIGNMENT, &off_Qij) ||
+      !reserve_region(&offset, sz_inarcs, CPU_ALIGNMENT, &off_inarcs) ||
+      !reserve_region(&offset, sz_outarcs, CPU_ALIGNMENT, &off_outarcs))
+    DIE("overflow nel layout della memoria CPU");
+
+  c->cpu_memory = xcalloc(1, offset);
+
+  char *base = (char *)c->cpu_memory;
+
+  c->domsize = (void *)(base + off_domsize);
+  c->Q_ij = (void *)(base + off_Qij);
+  c->inarcs = (void *)(base + off_inarcs);
+  c->outarcs = (void *)(base + off_outarcs);
 
   return c;
 }
@@ -175,11 +210,8 @@ static void inc_destroy(void *p) {
   Ctx *c = p;
   if (c == NULL) return;
 
-  free(c->Q_ij);
-  free(c->inarcs);
-  free(c->outarcs);
   free(c->arcs);
-  free(c->domsize);
+  free(c->cpu_memory);
   free(c);
 }
 
