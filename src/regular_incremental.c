@@ -160,8 +160,11 @@ static void *inc_create(const Dfa *dfa, int n) {
   size_t nm;
   size_t nplus1Q;
 
-  if (!checked_mul_size(n, Q, &nQ) || !checked_mul_size(n, m, &nm) ||
-      !checked_mul_size(n + 1, Q, &nplus1Q))
+  if ((size_t)n == SIZE_MAX) DIE("overflow nel calcolo di n + 1");
+
+  if (!checked_mul_size((size_t)n, (size_t)Q, &nQ) ||
+      !checked_mul_size((size_t)n, (size_t)m, &nm) ||
+      !checked_mul_size((size_t)n + 1, (size_t)Q, &nplus1Q))
     DIE("overflow nel calcolo delle dimensioni degli array");
 
   /*
@@ -198,10 +201,10 @@ static void *inc_create(const Dfa *dfa, int n) {
 
   char *base = (char *)c->cpu_memory;
 
-  c->domsize = (void *)(base + off_domsize);
-  c->Q_ij = (void *)(base + off_Qij);
-  c->inarcs = (void *)(base + off_inarcs);
-  c->outarcs = (void *)(base + off_outarcs);
+  c->domsize = (int *)(base + off_domsize);
+  c->Q_ij = (ArcList *)(base + off_Qij);
+  c->inarcs = (ArcList *)(base + off_inarcs);
+  c->outarcs = (ArcList *)(base + off_outarcs);
 
   return c;
 }
@@ -218,7 +221,7 @@ static void inc_destroy(void *p) {
 static RegStatus inc_filter(void *p, Domains *dom) {
   Ctx *c = p;
   const Dfa *M = c->dfa;
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  const int n = dom->n, m = M->nsyms, Q = M->nstates;
   if (dom->n != n || dom->m != m)
     DIE("inc_filter: dimensioni dominio/automa incoerenti");
 

@@ -9,6 +9,8 @@ typedef struct {
 } Predecessors;
 
 typedef struct {
+  const Dfa *dfa;
+  int n;
   int *d_deltaT;       /* nstates*nsyms */
   uint8_t *d_is_final; /* nstates, 0/1 */
   // uint8_t *d_B;           /* arcs da cui si arriva ad uno stato finale*/
@@ -20,12 +22,11 @@ typedef struct {
   int *d_domsize;         /* numero di valori presenti in dom[i] */
   size_t d_empty_domains; /* numero di domini vuoti */
   Predecessors d_predecessors;
-  uint8_t *h_domains;
   uint8_t *d_domains;
   void *d_memory;
 } Ctx;
 
-#define ALIGNMENT 256
+#define ALIGNMENT ((size_t)256)
 
 static void *gpu_v0_create(const Dfa *dfa, int n) {
   Ctx *c = (Ctx *)xcalloc(1, sizeof(*c));
@@ -35,6 +36,8 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
 
   if (n < 0 || m <= 0 || Q <= 0)
     DIE("gpu_v0_create: dimensioni n_vars/dominio/automa incoerenti");
+  c->dfa = dfa;
+  c->n = n;
 
   size_t *pred_off =
       (size_t *)xcalloc((size_t)Q + 1, sizeof *c->d_predecessors.pred_offset);
@@ -148,10 +151,46 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       cudaMemcpy(c->d_is_final, dfa->is_final, Q, cudaMemcpyHostToDevice));
 
   CUDA_CHECK(cudaMalloc(&c->d_domains, nm));
-  c->h_domains = (uint8_t *)xmalloc(nm);
 
   return c;
 }
 
-static void gpu_v0_destroy(void *p) { return; }
-static RegStatus gpu_v0_filter(void *p, Domains *dom) {}
+static void gpu_v0_destroy(void *p) {
+  Ctx *c = (Ctx *)p;
+  if (c == NULL) return;
+
+  free(c->d_memory);
+  free(c);
+  return;
+}
+
+static RegStatus gpu_v0_filter(void *p, Domains *dom) {
+  Ctx *c = (Ctx *)p;
+  const Dfa *M = c->dfa;
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (dom->n != n || dom->m != m)
+    DIE("inc_filter: dimensioni dominio/automa incoerenti");
+  CUDA_CHECK(
+      cudaMemcpy(c->d_domains, dom->d, (size_t)n * m, cudaMemcpyHostToDevice));
+  void *d_block_memory;
+  uint8_t *d_B;     /* arcs da cui si arriva ad uno stato finale*/
+  uint8_t *d_reach; /* N_1 ... N_n+1 */
+
+  size_t off_B;
+  size_t off_reach;
+  size_t offset = 0;
+  if ((size_t)n == SIZE_MAX) DIE("overflow nel calcolo di n + 1");
+  size_t sz_layers;
+  if (!checked_mul_size((size_t)n + 1, (size_t)Q, &sz_layers))
+    DIE("overflow nel calcolo delle dimensioni degli array");
+
+  if (!reserve_region(&offset, sz_layers, ALIGNMENT, &off_B) ||
+      !reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach))
+    DIE("gpu_v0_create: impossibile riservare l'indirizzo base + offset a "
+        "qualche array del context");
+
+  CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
+  char *base = (char *)d_block_memory;
+  d_B = (uint8_t *)(base + off_B);
+  d_reach = (uint8_t *)(base + off_reach);
+}
