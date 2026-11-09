@@ -107,26 +107,6 @@ static bool remove_dom_value(Ctx *c, Domains *dom, int i, int j) {
   return true;
 }
 
-static void inc_clear(Ctx *c) {
-  if (c == NULL) return;
-
-  const int n = c->n;
-  const int Q = c->dfa->nstates;
-  const int m = c->dfa->nsyms;
-
-  c->narcs = 0;
-
-  if (c->outarcs != NULL) {
-    memset(c->outarcs, 0, (size_t)n * Q * sizeof(*c->outarcs));
-  }
-  if (c->inarcs != NULL) {
-    memset(c->inarcs, 0, (size_t)(n + 1) * Q * sizeof(*c->inarcs));
-  }
-  if (c->Q_ij != NULL) {
-    memset(c->Q_ij, 0, (size_t)n * m * sizeof(*c->Q_ij));
-  }
-}
-
 static void next_generation(unsigned int *mark, const int Q,
                             unsigned int *generation) {
   if (*generation == UINT_MAX) {
@@ -172,14 +152,28 @@ static void *inc_create(const Dfa *dfa, int n) {
   size_t nplus1timesQ = (size_t)(n + 1) * dfa->nstates;
   c->inarcs = xcalloc(nplus1timesQ, sizeof *c->inarcs);
   c->outarcs = xcalloc(ntimesQ, sizeof *c->outarcs);
+
+  const int Q = c->dfa->nstates;
+  const int m = c->dfa->nsyms;
+  if (c->outarcs != NULL) {
+    memset(c->outarcs, 0, (size_t)n * Q * sizeof(*c->outarcs));
+  }
+  if (c->inarcs != NULL) {
+    memset(c->inarcs, 0, (size_t)(n + 1) * Q * sizeof(*c->inarcs));
+  }
+  if (c->Q_ij != NULL) {
+    memset(c->Q_ij, 0, (size_t)n * m * sizeof(*c->Q_ij));
+  }
+  if (c->domsize != NULL) {
+    memset(c->domsize, 0, (size_t)n);
+  }
+
   return c;
 }
 
 static void inc_destroy(void *p) {
   Ctx *c = p;
   if (c == NULL) return;
-
-  inc_clear(c);
 
   free(c->Q_ij);
   free(c->inarcs);
@@ -196,20 +190,15 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   if (dom->n != n || dom->m != m)
     DIE("inc_filter: dimensioni dominio/automa incoerenti");
 
-  c->empty_domains = 0;
-
   /* n*m iterations */
   for (int i = 0; i < n; ++i) {
-    c->domsize[i] = 0;
-
     for (int j = 0; j < m; ++j) {
       if (DOM(dom, i, j)) ++c->domsize[i];
     }
 
-    if (c->domsize[i] == 0) ++c->empty_domains;
+    if (c->domsize[i] == 0) return REG_FAIL;
   }
 
-  inc_clear(c);
   unsigned int *mark; /* nstates marcature temporanee */
   mark = xcalloc((size_t)Q, sizeof *mark);
   uint8_t *alive; /* (n + 1) * Q */
