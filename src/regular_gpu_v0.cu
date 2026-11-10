@@ -2,6 +2,8 @@
 #include "cuda_utils.cuh"
 #include "regular.h"
 
+#define ALIGNMENT ((size_t)256)
+
 typedef uint64_t size_pair_kj;
 typedef struct {
   size_t *pred_offset;
@@ -11,8 +13,8 @@ typedef struct {
 typedef struct {
   const Dfa *dfa;
   int n;
-  int *d_deltaT;       /* nstates*nsyms */
-  uint8_t *d_is_final; /* nstates, 0/1 */
+  const int *d_deltaT;       /* nstates*nsyms */
+  const uint8_t *d_is_final; /* nstates, 0/1 */
   // uint8_t *d_B;           /* arcs da cui si arriva ad uno stato finale*/
   // uint8_t *d_reach;       /* N_1 ... N_n+1 */
   uint8_t *d_supp;        /* Q_ij paper*/
@@ -25,8 +27,6 @@ typedef struct {
   uint8_t *d_domains;
   void *d_memory;
 } Ctx;
-
-#define ALIGNMENT ((size_t)256)
 
 static void *gpu_v0_create(const Dfa *dfa, int n) {
   Ctx *c = (Ctx *)xcalloc(1, sizeof(*c));
@@ -81,10 +81,13 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   size_t sz_supp;
   size_t sz_qcount, sz_outdeg, sz_indeg;
   size_t off_supp, off_qcount, off_outdeg;
-  size_t off_indeg, off_domsize;
+  size_t off_indeg;
   size_t sz_offset, sz_entries;
   size_t off_offset, off_entries;
-  size_t sz_deltaT;
+  size_t sz_deltaT, sz_domsize;
+  size_t off_deltaT, off_domsize;
+  size_t sz_is_final, sz_domains;
+  size_t off_is_final, off_domains;
   size_t offset = 0;
 
   size_t rows = (size_t)n + 1;
@@ -99,6 +102,9 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       !checked_mul_size(nQ, sizeof(int), &sz_outdeg) ||
       !checked_mul_size(rowsQ, sizeof(int), &sz_indeg) ||
       !checked_mul_size(deltaSize, sizeof(int), &sz_deltaT) ||
+      !checked_mul_size((size_t)n, sizeof(*c->d_domsize), &sz_domsize) ||
+      !checked_mul_size((size_t)Q, sizeof(*c->d_is_final), &sz_is_final) ||
+      !checked_mul_size(nm, sizeof(*c->d_domains), &sz_domains) ||
       !checked_mul_size((size_t)Q + 1, sizeof(size_t), &sz_offset) ||
       !checked_mul_size(pred_off[Q], sizeof(size_pair_kj), &sz_entries))
     DIE("gpu_v0_create: dimensione di qualche vettore del context incoerente");
@@ -108,13 +114,17 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       !reserve_region(&offset, sz_qcount, ALIGNMENT, &off_qcount) ||
       !reserve_region(&offset, sz_outdeg, ALIGNMENT, &off_outdeg) ||
       !reserve_region(&offset, sz_indeg, ALIGNMENT, &off_indeg) ||
-      !reserve_region(&offset, n, ALIGNMENT, &off_domsize) ||
+      !reserve_region(&offset, sz_domsize, ALIGNMENT, &off_domsize) ||
       !reserve_region(&offset, sz_offset, ALIGNMENT, &off_offset) ||
-      !reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries))
+      !reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries) ||
+      !reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT) ||
+      !reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final) ||
+      !reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains))
     DIE("gpu_v0_create: impossibile riservare l'indirizzo base + offset a "
         "qualche array del context");
 
   CUDA_CHECK(cudaMalloc(&c->d_memory, offset));
+  CUDA_CHECK(cudaMemset(c->d_memory, 0x00, offset));
 
   char *base = (char *)c->d_memory;
 
@@ -125,32 +135,32 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   c->d_domsize = (int *)(base + off_domsize);
   c->d_predecessors.pred_offset = (size_t *)(base + off_offset);
   c->d_predecessors.pred_entries = (size_pair_kj *)(base + off_entries);
+  c->d_deltaT = (const int *)(base + off_deltaT);
+  c->d_is_final = (const uint8_t *)(base + off_is_final);
+  c->d_domains = (uint8_t *)(base + off_domains);
 
   CUDA_CHECK(cudaMemcpy(c->d_predecessors.pred_offset, pred_off, sz_offset,
                         cudaMemcpyHostToDevice));
-
   CUDA_CHECK(cudaMemcpy(c->d_predecessors.pred_entries, pred_ent, sz_entries,
                         cudaMemcpyHostToDevice));
-
   free(pred_ent);
   free(pred_off);
+
   int *deltaT = (int *)xmalloc(sz_deltaT);
   for (int j = 0; j < m; ++j) {
     for (int k = 0; k < Q; ++k) {
       deltaT[(size_t)j * Q + k] = delta[(size_t)k * m + j];
     }
   }
-  CUDA_CHECK(cudaMalloc(&c->d_deltaT, sz_deltaT));
-  CUDA_CHECK(
-      cudaMemcpy(c->d_deltaT, deltaT, sz_deltaT, cudaMemcpyHostToDevice));
 
+  int *d_deltaT_temp = (int *)(base + off_deltaT);
+  CUDA_CHECK(
+      cudaMemcpy(d_deltaT_temp, deltaT, sz_deltaT, cudaMemcpyHostToDevice));
   free(deltaT);
 
-  CUDA_CHECK(cudaMalloc(&c->d_is_final, Q * sizeof *c->d_is_final));
-  CUDA_CHECK(
-      cudaMemcpy(c->d_is_final, dfa->is_final, Q, cudaMemcpyHostToDevice));
-
-  CUDA_CHECK(cudaMalloc(&c->d_domains, nm));
+  uint8_t *d_is_final_temp = (uint8_t *)(base + off_is_final);
+  CUDA_CHECK(cudaMemcpy(d_is_final_temp, dfa->is_final, sz_is_final,
+                        cudaMemcpyHostToDevice));
 
   return c;
 }
@@ -159,7 +169,7 @@ static void gpu_v0_destroy(void *p) {
   Ctx *c = (Ctx *)p;
   if (c == NULL) return;
 
-  free(c->d_memory);
+  CUDA_CHECK(cudaFree(c->d_memory));
   free(c);
   return;
 }
@@ -190,7 +200,27 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
         "qualche array del context");
 
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
+  CUDA_CHECK(cudaMemset(d_block_memory, 0x00, offset));
+
   char *base = (char *)d_block_memory;
   d_B = (uint8_t *)(base + off_B);
   d_reach = (uint8_t *)(base + off_reach);
+
+  CUDA_CHECK(cudaFree(d_block_memory));
 }
+
+__global__ void forward_layer(int i, int Q, int m, uint8_t *d_reach,
+                              uint8_t *d_domains, const int *d_deltaT) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int j = blockIdx.y * blockDim.y + threadIdx.y;
+
+  if (k >= Q || j >= m) return;
+
+  int q_dst = d_deltaT[(size_t)j * Q + k];
+  if (d_reach[(size_t)i * Q + k] && d_domains[(size_t)i * m + j] &&
+      q_dst >= 0) {
+    d_reach[(i + 1) * Q + q_dst] = 1;
+  }
+}
+
+__global__ void backward_layer() { return; }
