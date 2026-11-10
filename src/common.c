@@ -41,27 +41,32 @@ bool array_reserve(void **data, size_t *cap, size_t needed, size_t elem_size) {
   return true;
 }
 
-bool checked_mul_size(size_t a, size_t b, size_t *result) {
-  if (b != 0 && a > SIZE_MAX / b) return false;
+void checked_mul_size(size_t a, size_t b, size_t *result) {
+  if (result == NULL) DIE("checked_mul_size: puntatore result nullo");
+
+  if (b != 0 && a > SIZE_MAX / b)
+    DIE("checked_mul_size: overflow nel prodotto");
 
   *result = a * b;
-  return true;
 }
 
-bool reserve_region(size_t *offset, size_t bytes, size_t alignment,
+void reserve_region(size_t *offset, size_t bytes, size_t alignment,
                     size_t *start) {
-  if (alignment == 0 || (alignment & (alignment - 1)) != 0) return false;
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0)
+    DIE("reserve_region: allineamento non valido");
 
   size_t mask = alignment - 1;
 
-  if (*offset > SIZE_MAX - mask) return false;
+  if (offset == NULL || start == NULL) DIE("reserve_region: puntatore nullo");
+
+  if (*offset > SIZE_MAX - mask)
+    DIE("reserve_region: overflow durante l'allineamento");
 
   size_t aligned = (*offset + mask) & ~mask;
 
-  if (bytes > SIZE_MAX - aligned) return false;
+  if (bytes > SIZE_MAX - aligned)
+    DIE("reserve_region: overflow durante la prenotazione");
 
   *start = aligned;
   *offset = aligned + bytes;
-
-  return true;
 }

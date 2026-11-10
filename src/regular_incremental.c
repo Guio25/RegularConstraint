@@ -162,10 +162,9 @@ static void *inc_create(const Dfa *dfa, int n) {
 
   if ((size_t)n == SIZE_MAX) DIE("overflow nel calcolo di n + 1");
 
-  if (!checked_mul_size((size_t)n, (size_t)Q, &nQ) ||
-      !checked_mul_size((size_t)n, (size_t)m, &nm) ||
-      !checked_mul_size((size_t)n + 1, (size_t)Q, &nplus1Q))
-    DIE("overflow nel calcolo delle dimensioni degli array");
+  checked_mul_size((size_t)n, (size_t)Q, &nQ);
+  checked_mul_size((size_t)n, (size_t)m, &nm);
+  checked_mul_size((size_t)n + 1, (size_t)Q, &nplus1Q);
 
   /*
    * Calcolo della dimensione in byte di ciascuna regione.
@@ -175,11 +174,10 @@ static void *inc_create(const Dfa *dfa, int n) {
   size_t sz_inarcs;
   size_t sz_outarcs;
 
-  if (!checked_mul_size(n, sizeof(*c->domsize), &sz_domsize) ||
-      !checked_mul_size(nm, sizeof(*c->Q_ij), &sz_Qij) ||
-      !checked_mul_size(nplus1Q, sizeof(*c->inarcs), &sz_inarcs) ||
-      !checked_mul_size(nQ, sizeof(*c->outarcs), &sz_outarcs))
-    DIE("overflow nel calcolo delle dimensioni in byte");
+  checked_mul_size(n, sizeof(*c->domsize), &sz_domsize);
+  checked_mul_size(nm, sizeof(*c->Q_ij), &sz_Qij);
+  checked_mul_size(nplus1Q, sizeof(*c->inarcs), &sz_inarcs);
+  checked_mul_size(nQ, sizeof(*c->outarcs), &sz_outarcs);
 
   /*
    * Costruzione del layout della memoria.
@@ -191,11 +189,10 @@ static void *inc_create(const Dfa *dfa, int n) {
   size_t off_inarcs;
   size_t off_outarcs;
 
-  if (!reserve_region(&offset, sz_domsize, CPU_ALIGNMENT, &off_domsize) ||
-      !reserve_region(&offset, sz_Qij, CPU_ALIGNMENT, &off_Qij) ||
-      !reserve_region(&offset, sz_inarcs, CPU_ALIGNMENT, &off_inarcs) ||
-      !reserve_region(&offset, sz_outarcs, CPU_ALIGNMENT, &off_outarcs))
-    DIE("overflow nel layout della memoria CPU");
+  reserve_region(&offset, sz_domsize, CPU_ALIGNMENT, &off_domsize);
+  reserve_region(&offset, sz_Qij, CPU_ALIGNMENT, &off_Qij);
+  reserve_region(&offset, sz_inarcs, CPU_ALIGNMENT, &off_inarcs);
+  reserve_region(&offset, sz_outarcs, CPU_ALIGNMENT, &off_outarcs);
 
   c->cpu_memory = xcalloc(1, offset);
 

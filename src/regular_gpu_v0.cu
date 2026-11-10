@@ -94,34 +94,31 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   size_t nm, nQ, rowsQ;
 
   /* Dimensioni degli array */
-  if (!checked_mul_size(rows, (size_t)Q, &rowsQ) ||
-      !checked_mul_size((size_t)n, (size_t)m, &nm) ||
-      !checked_mul_size((size_t)n, (size_t)Q, &nQ) ||
-      !checked_mul_size(nm, (size_t)Q, &sz_supp) ||
-      !checked_mul_size(nm, sizeof(int), &sz_qcount) ||
-      !checked_mul_size(nQ, sizeof(int), &sz_outdeg) ||
-      !checked_mul_size(rowsQ, sizeof(int), &sz_indeg) ||
-      !checked_mul_size(deltaSize, sizeof(int), &sz_deltaT) ||
-      !checked_mul_size((size_t)n, sizeof(*c->d_domsize), &sz_domsize) ||
-      !checked_mul_size((size_t)Q, sizeof(*c->d_is_final), &sz_is_final) ||
-      !checked_mul_size(nm, sizeof(*c->d_domains), &sz_domains) ||
-      !checked_mul_size((size_t)Q + 1, sizeof(size_t), &sz_offset) ||
-      !checked_mul_size(pred_off[Q], sizeof(size_pair_kj), &sz_entries))
-    DIE("gpu_v0_create: dimensione di qualche vettore del context incoerente");
+  checked_mul_size(rows, (size_t)Q, &rowsQ);
+  checked_mul_size((size_t)n, (size_t)m, &nm);
+  checked_mul_size((size_t)n, (size_t)Q, &nQ);
+  checked_mul_size(nm, (size_t)Q, &sz_supp);
+  checked_mul_size(nm, sizeof(int), &sz_qcount);
+  checked_mul_size(nQ, sizeof(int), &sz_outdeg);
+  checked_mul_size(rowsQ, sizeof(int), &sz_indeg);
+  checked_mul_size(deltaSize, sizeof(int), &sz_deltaT);
+  checked_mul_size((size_t)n, sizeof(*c->d_domsize), &sz_domsize);
+  checked_mul_size((size_t)Q, sizeof(*c->d_is_final), &sz_is_final);
+  checked_mul_size(nm, sizeof(*c->d_domains), &sz_domains);
+  checked_mul_size((size_t)Q + 1, sizeof(size_t), &sz_offset);
+  checked_mul_size(pred_off[Q], sizeof(size_pair_kj), &sz_entries);
 
   /* Costruzione del layout */
-  if (!reserve_region(&offset, sz_supp, ALIGNMENT, &off_supp) ||
-      !reserve_region(&offset, sz_qcount, ALIGNMENT, &off_qcount) ||
-      !reserve_region(&offset, sz_outdeg, ALIGNMENT, &off_outdeg) ||
-      !reserve_region(&offset, sz_indeg, ALIGNMENT, &off_indeg) ||
-      !reserve_region(&offset, sz_domsize, ALIGNMENT, &off_domsize) ||
-      !reserve_region(&offset, sz_offset, ALIGNMENT, &off_offset) ||
-      !reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries) ||
-      !reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT) ||
-      !reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final) ||
-      !reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains))
-    DIE("gpu_v0_create: impossibile riservare l'indirizzo base + offset a "
-        "qualche array del context");
+  reserve_region(&offset, sz_supp, ALIGNMENT, &off_supp);
+  reserve_region(&offset, sz_qcount, ALIGNMENT, &off_qcount);
+  reserve_region(&offset, sz_outdeg, ALIGNMENT, &off_outdeg);
+  reserve_region(&offset, sz_indeg, ALIGNMENT, &off_indeg);
+  reserve_region(&offset, sz_domsize, ALIGNMENT, &off_domsize);
+  reserve_region(&offset, sz_offset, ALIGNMENT, &off_offset);
+  reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries);
+  reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT);
+  reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final);
+  reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains);
 
   CUDA_CHECK(cudaMalloc(&c->d_memory, offset));
   CUDA_CHECK(cudaMemset(c->d_memory, 0x00, offset));
@@ -191,13 +188,10 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   size_t offset = 0;
   if ((size_t)n == SIZE_MAX) DIE("overflow nel calcolo di n + 1");
   size_t sz_layers;
-  if (!checked_mul_size((size_t)n + 1, (size_t)Q, &sz_layers))
-    DIE("overflow nel calcolo delle dimensioni degli array");
+  checked_mul_size((size_t)n + 1, (size_t)Q, &sz_layers);
 
-  if (!reserve_region(&offset, sz_layers, ALIGNMENT, &off_B) ||
-      !reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach))
-    DIE("gpu_v0_create: impossibile riservare l'indirizzo base + offset a "
-        "qualche array del context");
+  reserve_region(&offset, sz_layers, ALIGNMENT, &off_B);
+  reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach);
 
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
   CUDA_CHECK(cudaMemset(d_block_memory, 0x00, offset));
@@ -205,6 +199,10 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   char *base = (char *)d_block_memory;
   d_B = (uint8_t *)(base + off_B);
   d_reach = (uint8_t *)(base + off_reach);
+
+  uint8_t one = 1;
+  CUDA_CHECK(
+      cudaMemcpy(d_reach + M->q0, &one, sizeof(one), cudaMemcpyHostToDevice));
 
   CUDA_CHECK(cudaFree(d_block_memory));
 }
