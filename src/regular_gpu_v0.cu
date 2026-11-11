@@ -3,6 +3,8 @@
 #include "regular.h"
 
 #define ALIGNMENT ((size_t)256)
+#define BX 32
+#define BY 4
 
 typedef uint64_t size_pair_kj;
 typedef struct {
@@ -17,12 +19,11 @@ typedef struct {
   const uint8_t *d_is_final; /* nstates, 0/1 */
   // uint8_t *d_B;           /* arcs da cui si arriva ad uno stato finale*/
   // uint8_t *d_reach;       /* N_1 ... N_n+1 */
-  uint8_t *d_supp;        /* Q_ij paper*/
-  int *d_qcount;          /*n arcs in Q_ij */
-  int *d_outdeg;          /* arcs uscenti (i,k) */
-  int *d_indeg;           /* arcs entranti in (i,k)  */
-  int *d_domsize;         /* numero di valori presenti in dom[i] */
-  size_t d_empty_domains; /* numero di domini vuoti */
+  uint8_t *d_supp; /* Q_ij paper*/
+  int *d_qcount;   /*n arcs in Q_ij */
+  int *d_outdeg;   /* arcs uscenti (i,k) */
+  int *d_indeg;    /* arcs entranti in (i,k)  */
+  int *d_domsize;  /* numero di valori presenti in dom[i] */
   Predecessors d_predecessors;
   uint8_t *d_domains;
   void *d_memory;
@@ -204,7 +205,76 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(cudaMemcpy(d_can_reach_final + ((size_t)n * Q), c->d_is_final,
                         (size_t)Q, cudaMemcpyDeviceToDevice));
 
+  cudaStream_t stream_forward;
+  cudaStream_t stream_backward;
+  cudaStream_t stream_build;
+
+  cudaEvent_t event_forward_done;
+  cudaEvent_t event_backward_done;
+
+  CUDA_CHECK(cudaStreamCreate(&stream_forward));
+  CUDA_CHECK(cudaStreamCreate(&stream_backward));
+  CUDA_CHECK(cudaStreamCreate(&stream_build));
+
+  CUDA_CHECK(
+      cudaEventCreateWithFlags(&event_forward_done, cudaEventDisableTiming));
+  CUDA_CHECK(
+      cudaEventCreateWithFlags(&event_backward_done, cudaEventDisableTiming));
+
+  dim3 block(BX, BY, 1);
+  dim3 grid_2d((Q + BX - 1) / BX, (m + BY - 1) / BY, 1);
+  dim3 grid_3d((Q + BX - 1) / BX, (m + BY - 1) / BY, n);
+
+  /* Forward: N_0 -> N_1 -> ... -> N_n */
+  for (int i = 0; i < n; ++i) {
+    forward_layer<<<grid_2d, block, 0, stream_forward>>>(
+        i, Q, m, d_reach, c->d_domains, c->d_deltaT);
+  }
+  CUDA_CHECK(cudaEventRecord(event_forward_done, stream_forward));
+
+  /* Backward: C_n -> C_(n-1) -> ... -> C_0 */
+  for (int i = n - 1; i >= 0; --i) {
+    backward_layer<<<grid_2d, block, 0, stream_backward>>>(
+        i, Q, m, d_can_reach_final, c->d_domains, c->d_deltaT);
+  }
+  CUDA_CHECK(cudaEventRecord(event_backward_done, stream_backward));
+
+  CUDA_CHECK(cudaStreamWaitEvent(stream_build, event_forward_done, 0));
+  CUDA_CHECK(cudaStreamWaitEvent(stream_build, event_backward_done, 0));
+
+  build_support_graph<<<grid_3d, block, 0, stream_build>>>(
+      n, Q, m, c->d_supp, d_reach, d_can_reach_final, c->d_domains, c->d_deltaT,
+      c->d_qcount, c->d_outdeg, c->d_indeg);
+
+  apply_filter_domains<<<grid_2d, block, 0, stream_build>>>(
+      n, m, c->d_domains, c->d_qcount, c->d_domsize);
+
+  CUDA_CHECK(cudaStreamSynchronize(stream_build));
+  CUDA_CHECK(
+      cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
+
+  size_t sz_domsize = (size_t)n * sizeof *c->d_domsize;
+  int *h_domsize = (int *)xmalloc(sz_domsize);
+  CUDA_CHECK(
+      cudaMemcpy(h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
+
+  size_t empty_domains = 0;
+
+  for (int i = 0; i < n; ++i) {
+    if (h_domsize[i] == 0) ++empty_domains;
+  }
+
+  free(h_domsize);
   CUDA_CHECK(cudaFree(d_block_memory));
+
+  CUDA_CHECK(cudaEventDestroy(event_forward_done));
+  CUDA_CHECK(cudaEventDestroy(event_backward_done));
+
+  CUDA_CHECK(cudaStreamDestroy(stream_forward));
+  CUDA_CHECK(cudaStreamDestroy(stream_backward));
+  CUDA_CHECK(cudaStreamDestroy(stream_build));
+
+  return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
 __global__ void forward_layer(int i, int Q, int m, uint8_t *reach,
@@ -235,24 +305,56 @@ __global__ void backward_layer(int i, int Q, int m, uint8_t *can_reach_final,
 }
 
 __global__ void build_support_graph(int n, int Q, int m, uint8_t *supp,
-                                    uint8_t *reach, uint8_t *can_reach_final,
-                                    uint8_t *domains, const int *deltaT,
+                                    const uint8_t *reach,
+                                    const uint8_t *can_reach_final,
+                                    const uint8_t *domains, const int *deltaT,
                                     int *qcount, int *outdeg, int *indeg) {
   int i = blockIdx.z;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
   int k = blockIdx.x * blockDim.x + threadIdx.x;
+  bool valid = false;
 
-  if (j >= m || k >= Q) return;
+  if (j < m && k < Q) {
+    int q_dst = deltaT[(size_t)j * Q + k];
 
-  int q_dst = deltaT[(size_t)j * Q + k];
-  if (q_dst >= 0 && domains[(size_t)i * m + j] &&
-      can_reach_final[(size_t)(i + 1) * Q + q_dst] &&
-      reach[(size_t)i * Q + k]) {
-    supp[((size_t)i * m + j) * Q + k] = 1;
-    atomicAdd(&qcount[(size_t)i * m + j], 1);
-    atomicAdd(&outdeg[(size_t)i * Q + k], 1);
-    atomicAdd(&indeg[(size_t)(i + 1) * Q + q_dst], 1);
+    if (q_dst >= 0 && q_dst < Q && domains[(size_t)i * m + j] &&
+        can_reach_final[(size_t)(i + 1) * Q + q_dst] &&
+        reach[(size_t)i * Q + k]) {
+      valid = true;
+
+      supp[((size_t)i * m + j) * Q + k] = 1;
+
+      atomicAdd(&outdeg[(size_t)i * Q + k], 1);
+      atomicAdd(&indeg[(size_t)(i + 1) * Q + q_dst], 1);
+    }
+  }
+  unsigned int mask = __ballot_sync(0xffffffff, valid);
+  int count = __popc(mask);
+
+  int lane_id = threadIdx.x & 31;
+
+  if (lane_id == 0 && count > 0) atomicAdd(&qcount[(size_t)i * m + j], count);
+}
+
+__global__ void apply_filter_domains(int n, int m, uint8_t *domains,
+                                     const int *qcount, int *domsize) {
+  int j = blockIdx.x * blockDim.x + threadIdx.x;
+  int i = blockIdx.y * blockDim.y + threadIdx.y;
+
+  bool supported = false;
+
+  if (i < n && j < m) {
+    size_t idx = (size_t)i * m + j;
+
+    supported = (domains[idx] && qcount[idx] > 0);
+
+    domains[idx] = (uint8_t)supported;
   }
 
-  return;
+  unsigned int mask = __ballot_sync(0xffffffff, supported);
+  int count = __popc(mask);
+
+  if ((threadIdx.x & 31) == 0 && i < n && count > 0) {
+    atomicAdd(&domsize[i], count);
+  }
 }
