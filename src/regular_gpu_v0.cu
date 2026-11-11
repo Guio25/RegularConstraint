@@ -180,45 +180,79 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(
       cudaMemcpy(c->d_domains, dom->d, (size_t)n * m, cudaMemcpyHostToDevice));
   void *d_block_memory;
-  uint8_t *d_B;     /* arcs da cui si arriva ad uno stato finale*/
-  uint8_t *d_reach; /* N_1 ... N_n+1 */
+  uint8_t *d_can_reach_final; /* arcs da cui si arriva ad uno stato finale*/
+  uint8_t *d_reach;           /* N_1 ... N_n+1 */
 
-  size_t off_B;
+  size_t off_can_reach_final;
   size_t off_reach;
   size_t offset = 0;
   if ((size_t)n == SIZE_MAX) DIE("overflow nel calcolo di n + 1");
   size_t sz_layers;
   checked_mul_size((size_t)n + 1, (size_t)Q, &sz_layers);
 
-  reserve_region(&offset, sz_layers, ALIGNMENT, &off_B);
+  reserve_region(&offset, sz_layers, ALIGNMENT, &off_can_reach_final);
   reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach);
 
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
   CUDA_CHECK(cudaMemset(d_block_memory, 0x00, offset));
 
   char *base = (char *)d_block_memory;
-  d_B = (uint8_t *)(base + off_B);
+  d_can_reach_final = (uint8_t *)(base + off_can_reach_final);
   d_reach = (uint8_t *)(base + off_reach);
 
-  uint8_t one = 1;
-  CUDA_CHECK(
-      cudaMemcpy(d_reach + M->q0, &one, sizeof(one), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemset(d_reach + M->q0, 1, sizeof(uint8_t)));
+  CUDA_CHECK(cudaMemcpy(d_can_reach_final + ((size_t)n * Q), c->d_is_final,
+                        (size_t)Q, cudaMemcpyDeviceToDevice));
 
   CUDA_CHECK(cudaFree(d_block_memory));
 }
 
-__global__ void forward_layer(int i, int Q, int m, uint8_t *d_reach,
-                              uint8_t *d_domains, const int *d_deltaT) {
+__global__ void forward_layer(int i, int Q, int m, uint8_t *reach,
+                              uint8_t *domains, const int *deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
   if (k >= Q || j >= m) return;
 
-  int q_dst = d_deltaT[(size_t)j * Q + k];
-  if (d_reach[(size_t)i * Q + k] && d_domains[(size_t)i * m + j] &&
-      q_dst >= 0) {
-    d_reach[(i + 1) * Q + q_dst] = 1;
+  int q_dst = deltaT[(size_t)j * Q + k];
+  if (reach[(size_t)i * Q + k] && domains[(size_t)i * m + j] && q_dst >= 0) {
+    reach[(i + 1) * Q + q_dst] = 1;
   }
 }
 
-__global__ void backward_layer() { return; }
+__global__ void backward_layer(int i, int Q, int m, uint8_t *can_reach_final,
+                               uint8_t *domains, const int *deltaT) {
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  int j = blockIdx.y * blockDim.y + threadIdx.y;
+
+  if (k >= Q || j >= m) return;
+
+  int q_dst = deltaT[(size_t)j * Q + k];
+  if (q_dst >= 0 && domains[(size_t)i * m + j] &&
+      can_reach_final[(size_t)(i + 1) * Q + q_dst]) {
+    can_reach_final[i * Q + k] = 1;
+  }
+}
+
+__global__ void build_support_graph(int n, int Q, int m, uint8_t *supp,
+                                    uint8_t *reach, uint8_t *can_reach_final,
+                                    uint8_t *domains, const int *deltaT,
+                                    int *qcount, int *outdeg, int *indeg) {
+  int i = blockIdx.z;
+  int j = blockIdx.y * blockDim.y + threadIdx.y;
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+
+  if (j >= m || k >= Q) return;
+
+  int q_dst = deltaT[(size_t)j * Q + k];
+  if (q_dst >= 0 && domains[(size_t)i * m + j] &&
+      can_reach_final[(size_t)(i + 1) * Q + q_dst] &&
+      reach[(size_t)i * Q + k]) {
+    supp[((size_t)i * m + j) * Q + k] = 1;
+    atomicAdd(&qcount[(size_t)i * m + j], 1);
+    atomicAdd(&outdeg[(size_t)i * Q + k], 1);
+    atomicAdd(&indeg[(size_t)(i + 1) * Q + q_dst], 1);
+  }
+
+  return;
+}
