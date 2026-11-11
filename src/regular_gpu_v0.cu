@@ -216,31 +216,22 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(cudaStreamCreate(&stream_backward));
   CUDA_CHECK(cudaStreamCreate(&stream_build));
 
-  CUDA_CHECK(
-      cudaEventCreateWithFlags(&event_forward_done, cudaEventDisableTiming));
-  CUDA_CHECK(
-      cudaEventCreateWithFlags(&event_backward_done, cudaEventDisableTiming));
-
   dim3 block(BX, BY, 1);
   dim3 grid_2d((Q + BX - 1) / BX, (m + BY - 1) / BY, 1);
   dim3 grid_3d((Q + BX - 1) / BX, (m + BY - 1) / BY, n);
 
-  /* Forward: N_0 -> N_1 -> ... -> N_n */
   for (int i = 0; i < n; ++i) {
     forward_layer<<<grid_2d, block, 0, stream_forward>>>(
         i, Q, m, d_reach, c->d_domains, c->d_deltaT);
   }
-  CUDA_CHECK(cudaEventRecord(event_forward_done, stream_forward));
 
-  /* Backward: C_n -> C_(n-1) -> ... -> C_0 */
   for (int i = n - 1; i >= 0; --i) {
     backward_layer<<<grid_2d, block, 0, stream_backward>>>(
         i, Q, m, d_can_reach_final, c->d_domains, c->d_deltaT);
   }
-  CUDA_CHECK(cudaEventRecord(event_backward_done, stream_backward));
 
-  CUDA_CHECK(cudaStreamWaitEvent(stream_build, event_forward_done, 0));
-  CUDA_CHECK(cudaStreamWaitEvent(stream_build, event_backward_done, 0));
+  CUDA_CHECK(cudaStreamSynchronize(stream_forward));
+  CUDA_CHECK(cudaStreamSynchronize(stream_backward));
 
   build_support_graph<<<grid_3d, block, 0, stream_build>>>(
       n, Q, m, c->d_supp, d_reach, d_can_reach_final, c->d_domains, c->d_deltaT,
@@ -267,9 +258,6 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   free(h_domsize);
   CUDA_CHECK(cudaFree(d_block_memory));
 
-  CUDA_CHECK(cudaEventDestroy(event_forward_done));
-  CUDA_CHECK(cudaEventDestroy(event_backward_done));
-
   CUDA_CHECK(cudaStreamDestroy(stream_forward));
   CUDA_CHECK(cudaStreamDestroy(stream_backward));
   CUDA_CHECK(cudaStreamDestroy(stream_build));
@@ -277,8 +265,8 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
-__global__ void forward_layer(int i, int Q, int m, uint8_t *reach,
-                              uint8_t *domains, const int *deltaT) {
+__global__ static void forward_layer(int i, int Q, int m, uint8_t *reach,
+                                     uint8_t *domains, const int *deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -290,8 +278,9 @@ __global__ void forward_layer(int i, int Q, int m, uint8_t *reach,
   }
 }
 
-__global__ void backward_layer(int i, int Q, int m, uint8_t *can_reach_final,
-                               uint8_t *domains, const int *deltaT) {
+__global__ static void backward_layer(int i, int Q, int m,
+                                      uint8_t *can_reach_final,
+                                      uint8_t *domains, const int *deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -304,11 +293,12 @@ __global__ void backward_layer(int i, int Q, int m, uint8_t *can_reach_final,
   }
 }
 
-__global__ void build_support_graph(int n, int Q, int m, uint8_t *supp,
-                                    const uint8_t *reach,
-                                    const uint8_t *can_reach_final,
-                                    const uint8_t *domains, const int *deltaT,
-                                    int *qcount, int *outdeg, int *indeg) {
+__global__ static void build_support_graph(int n, int Q, int m, uint8_t *supp,
+                                           const uint8_t *reach,
+                                           const uint8_t *can_reach_final,
+                                           const uint8_t *domains,
+                                           const int *deltaT, int *qcount,
+                                           int *outdeg, int *indeg) {
   int i = blockIdx.z;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
   int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -336,8 +326,8 @@ __global__ void build_support_graph(int n, int Q, int m, uint8_t *supp,
   if (lane_id == 0 && count > 0) atomicAdd(&qcount[(size_t)i * m + j], count);
 }
 
-__global__ void apply_filter_domains(int n, int m, uint8_t *domains,
-                                     const int *qcount, int *domsize) {
+__global__ static void apply_filter_domains(int n, int m, uint8_t *domains,
+                                            const int *qcount, int *domsize) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   int i = blockIdx.y * blockDim.y + threadIdx.y;
 
