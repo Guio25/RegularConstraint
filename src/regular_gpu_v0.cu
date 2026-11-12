@@ -29,14 +29,46 @@ typedef struct {
   void *d_memory;
 } Ctx;
 
+__global__ static void forward_layer(int i, int Q, int m, uint8_t *reach,
+                                     uint8_t *domains, const int *deltaT);
+__global__ static void backward_layer(int i, int Q, int m,
+                                      uint8_t *can_reach_final,
+                                      uint8_t *domains, const int *deltaT);
+__global__ static void build_support_graph(int n, int Q, int m, uint8_t *supp,
+                                           const uint8_t *reach,
+                                           const uint8_t *can_reach_final,
+                                           const uint8_t *domains,
+                                           const int *deltaT, int *qcount,
+                                           int *outdeg, int *indeg);
+__global__ static void apply_filter_domains(int n, int m, uint8_t *domains,
+                                            const int *qcount, int *domsize);
+
 static void *gpu_v0_create(const Dfa *dfa, int n) {
+  int device_count = 0;
+  cudaError_t err = cudaGetDeviceCount(&device_count);
+
+  if (err != cudaSuccess || device_count == 0) {
+    return NULL;
+  }
   Ctx *c = (Ctx *)xcalloc(1, sizeof(*c));
   int Q = dfa->nstates;
   int m = dfa->nsyms;
   int *delta = dfa->delta;
 
-  if (n < 0 || m <= 0 || Q <= 0)
+  if (n <= 0 || m <= 0 || Q <= 0)
     DIE("gpu_v0_create: dimensioni n_vars/dominio/automa incoerenti");
+
+  int device;
+  cudaDeviceProp prop;
+
+  CUDA_CHECK(cudaGetDevice(&device));
+
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+
+  if (n > prop.maxGridSize[2]) {
+    DIE("gpu_v0_create: Il numero di variabili supera la capacità della GPU");
+  }
+
   c->dfa = dfa;
   c->n = n;
 
@@ -67,8 +99,9 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   size_t *cur = (size_t *)xcalloc(Q, sizeof *cur);
   // cur[q] indica la prossima posizione libera della lista dello stato q.
   for (int q = 0; q < Q; ++q) cur[q] = pred_off[q];
-  /*Percorrendo j nel ciclo esterno e k in quello interno, le voci di ogni stato
-   * risultano ordinate per j·Q + k, cioè per posizione nella riga di supp*/
+  /*Percorrendo j nel ciclo esterno e k in quello interno, le voci di ogni
+   * stato risultano ordinate per j·Q + k, cioè per posizione nella riga di
+   * supp*/
   for (int j = 0; j < m; ++j) {
     for (int k = 0; k < Q; ++k) {
       int q_dst = DFA_NEXT(dfa, k, j);
@@ -209,9 +242,6 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   cudaStream_t stream_backward;
   cudaStream_t stream_build;
 
-  cudaEvent_t event_forward_done;
-  cudaEvent_t event_backward_done;
-
   CUDA_CHECK(cudaStreamCreate(&stream_forward));
   CUDA_CHECK(cudaStreamCreate(&stream_backward));
   CUDA_CHECK(cudaStreamCreate(&stream_build));
@@ -221,14 +251,22 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   dim3 grid_3d((Q + BX - 1) / BX, (m + BY - 1) / BY, n);
 
   for (int i = 0; i < n; ++i) {
+    const uint8_t *__restrict__ reach_cur = d_reach + (size_t)i * Q;
+    uint8_t *__restrict__ reach_next = d_reach + (size_t)(i + 1) * Q;
     forward_layer<<<grid_2d, block, 0, stream_forward>>>(
-        i, Q, m, d_reach, c->d_domains, c->d_deltaT);
+        i, Q, m, reach_cur, reach_next, c->d_domains, c->d_deltaT);
   }
 
   for (int i = n - 1; i >= 0; --i) {
+    uint8_t *__restrict__ can_reach_final_cur = d_reach + (size_t)i * Q;
+    const uint8_t *__restrict__ can_reach_final_next =
+        d_reach + (size_t)(i + 1) * Q;
     backward_layer<<<grid_2d, block, 0, stream_backward>>>(
-        i, Q, m, d_can_reach_final, c->d_domains, c->d_deltaT);
+        i, Q, m, can_reach_final_cur, can_reach_final_next, c->d_domains,
+        c->d_deltaT);
   }
+
+  CUDA_CHECK(cudaGetLastError());
 
   CUDA_CHECK(cudaStreamSynchronize(stream_forward));
   CUDA_CHECK(cudaStreamSynchronize(stream_backward));
@@ -237,7 +275,8 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
       n, Q, m, c->d_supp, d_reach, d_can_reach_final, c->d_domains, c->d_deltaT,
       c->d_qcount, c->d_outdeg, c->d_indeg);
 
-  apply_filter_domains<<<grid_2d, block, 0, stream_build>>>(
+  dim3 grid_dom((m + BX - 1) / BX, (n + BY - 1) / BY, 1);
+  apply_filter_domains<<<grid_dom, block, 0, stream_build>>>(
       n, m, c->d_domains, c->d_qcount, c->d_domsize);
 
   CUDA_CHECK(cudaStreamSynchronize(stream_build));
@@ -265,40 +304,42 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
-__global__ static void forward_layer(int i, int Q, int m, uint8_t *reach,
-                                     uint8_t *domains, const int *deltaT) {
+__global__ static void forward_layer(int i, int Q, int m,
+                                     const uint8_t *__restrict__ reach_cur,
+                                     uint8_t *__restrict__ reach_next,
+                                     const uint8_t *__restrict__ domains,
+                                     const int *__restrict__ deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
   if (k >= Q || j >= m) return;
 
   int q_dst = deltaT[(size_t)j * Q + k];
-  if (reach[(size_t)i * Q + k] && domains[(size_t)i * m + j] && q_dst >= 0) {
-    reach[(i + 1) * Q + q_dst] = 1;
+  if (reach_cur[k] && domains[(size_t)i * m + j] && q_dst >= 0) {
+    reach_next[q_dst] = 1;
   }
 }
 
-__global__ static void backward_layer(int i, int Q, int m,
-                                      uint8_t *can_reach_final,
-                                      uint8_t *domains, const int *deltaT) {
+__global__ static void backward_layer(
+    int i, int Q, int m, uint8_t *__restrict__ can_reach_final_cur,
+    const uint8_t *__restrict__ can_reach_final_next,
+    const uint8_t *__restrict__ domains, const int *__restrict__ deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
   if (k >= Q || j >= m) return;
 
   int q_dst = deltaT[(size_t)j * Q + k];
-  if (q_dst >= 0 && domains[(size_t)i * m + j] &&
-      can_reach_final[(size_t)(i + 1) * Q + q_dst]) {
-    can_reach_final[i * Q + k] = 1;
+  if (q_dst >= 0 && domains[(size_t)i * m + j] && can_reach_final_next[q_dst]) {
+    can_reach_final_cur[k] = 1;
   }
 }
 
-__global__ static void build_support_graph(int n, int Q, int m, uint8_t *supp,
-                                           const uint8_t *reach,
-                                           const uint8_t *can_reach_final,
-                                           const uint8_t *domains,
-                                           const int *deltaT, int *qcount,
-                                           int *outdeg, int *indeg) {
+__global__ static void build_support_graph(
+    int n, int Q, int m, uint8_t *supp, const uint8_t *__restrict__ reach,
+    const uint8_t *__restrict__ can_reach_final,
+    const uint8_t *__restrict__ domains, const int *__restrict__ deltaT,
+    int *__restrict__ qcount, int *outdeg, int *indeg) {
   int i = blockIdx.z;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
   int k = blockIdx.x * blockDim.x + threadIdx.x;
