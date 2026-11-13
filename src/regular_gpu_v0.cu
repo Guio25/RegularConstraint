@@ -17,13 +17,14 @@ typedef struct {
   int n;
   const int *d_deltaT;       /* nstates*nsyms */
   const uint8_t *d_is_final; /* nstates, 0/1 */
-  // uint8_t *d_B;           /* arcs da cui si arriva ad uno stato finale*/
-  // uint8_t *d_reach;       /* N_1 ... N_n+1 */
-  uint8_t *d_supp; /* Q_ij paper*/
-  int *d_qcount;   /*n arcs in Q_ij */
-  int *d_outdeg;   /* arcs uscenti (i,k) */
-  int *d_indeg;    /* arcs entranti in (i,k)  */
-  int *d_domsize;  /* numero di valori presenti in dom[i] */
+  uint8_t *d_supp;           /* Q_ij paper*/
+  int *d_qcount;             /*n arcs in Q_ij */
+  int *d_outdeg;             /* arcs uscenti (i,k) */
+  int *d_indeg;              /* arcs entranti in (i,k)  */
+  int *d_domsize;            /* numero di valori presenti in dom[i] */
+  uint8_t *d_seed_fwd;
+  uint8_t *d_seed_bwd;
+  size_t call_bytes;
   Predecessors d_predecessors;
   uint8_t *d_domains;
   void *d_memory;
@@ -122,6 +123,8 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   size_t off_deltaT, off_domsize;
   size_t sz_is_final, sz_domains;
   size_t off_is_final, off_domains;
+  size_t call_bytes = 2 * (size_t)Q;
+  size_t off_call;
   size_t offset = 0;
 
   size_t rows = (size_t)n + 1;
@@ -153,6 +156,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT);
   reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final);
   reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains);
+  reserve_region(&offset, call_bytes, ALIGNMENT, &off_call);
 
   CUDA_CHECK(cudaMalloc(&c->d_memory, offset));
   CUDA_CHECK(cudaMemset(c->d_memory, 0x00, offset));
@@ -164,6 +168,9 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   c->d_outdeg = (int *)(base + off_outdeg);
   c->d_indeg = (int *)(base + off_indeg);
   c->d_domsize = (int *)(base + off_domsize);
+  c->d_seed_fwd = (uint8_t *)(base + off_call);
+  c->d_seed_bwd = c->d_seed_fwd + Q;
+  c->call_bytes = call_bytes;
   c->d_predecessors.pred_offset = (size_t *)(base + off_offset);
   c->d_predecessors.pred_entries = (size_pair_kj *)(base + off_entries);
   c->d_deltaT = (const int *)(base + off_deltaT);
@@ -214,7 +221,7 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(
       cudaMemcpy(c->d_domains, dom->d, (size_t)n * m, cudaMemcpyHostToDevice));
   void *d_block_memory;
-  uint8_t *d_can_reach_final; /* arcs da cui si arriva ad uno stato finale*/
+  uint8_t *d_can_reach_final; /* nodes da cui si arriva ad uno stato finale*/
   uint8_t *d_reach;           /* N_1 ... N_n+1 */
 
   size_t off_can_reach_final;
@@ -251,16 +258,16 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   dim3 grid_3d((Q + BX - 1) / BX, (m + BY - 1) / BY, n);
 
   for (int i = 0; i < n; ++i) {
-    const uint8_t *__restrict__ reach_cur = d_reach + (size_t)i * Q;
-    uint8_t *__restrict__ reach_next = d_reach + (size_t)(i + 1) * Q;
+    const uint8_t *reach_cur = d_reach + (size_t)i * Q;
+    uint8_t *reach_next = d_reach + (size_t)(i + 1) * Q;
     forward_layer<<<grid_2d, block, 0, stream_forward>>>(
         i, Q, m, reach_cur, reach_next, c->d_domains, c->d_deltaT);
   }
 
   for (int i = n - 1; i >= 0; --i) {
-    uint8_t *__restrict__ can_reach_final_cur = d_reach + (size_t)i * Q;
-    const uint8_t *__restrict__ can_reach_final_next =
-        d_reach + (size_t)(i + 1) * Q;
+    uint8_t *can_reach_final_cur = d_can_reach_final + (size_t)i * Q;
+    const uint8_t *can_reach_final_next =
+        d_can_reach_final + (size_t)(i + 1) * Q;
     backward_layer<<<grid_2d, block, 0, stream_backward>>>(
         i, Q, m, can_reach_final_cur, can_reach_final_next, c->d_domains,
         c->d_deltaT);
@@ -274,10 +281,12 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   build_support_graph<<<grid_3d, block, 0, stream_build>>>(
       n, Q, m, c->d_supp, d_reach, d_can_reach_final, c->d_domains, c->d_deltaT,
       c->d_qcount, c->d_outdeg, c->d_indeg);
+  CUDA_CHECK(cudaGetLastError());
 
   dim3 grid_dom((m + BX - 1) / BX, (n + BY - 1) / BY, 1);
   apply_filter_domains<<<grid_dom, block, 0, stream_build>>>(
       n, m, c->d_domains, c->d_qcount, c->d_domsize);
+  CUDA_CHECK(cudaGetLastError());
 
   CUDA_CHECK(cudaStreamSynchronize(stream_build));
   CUDA_CHECK(
@@ -302,6 +311,54 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(cudaStreamDestroy(stream_build));
 
   return empty_domains > 0 ? REG_FAIL : REG_OK;
+}
+
+static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
+  Ctx *c = (Ctx *)p;
+  const Dfa *M = c->dfa;
+  if (dom->n != c->n || dom->m != c->dfa->nsyms)
+    DIE("gpu_v0_filter: dimensioni dominio/automa incoerenti");
+  const int n = c->n, m = M->nsyms, Q = M->nstates;
+
+  CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
+  size_t empty_domains = 0;
+
+  return empty_domains > 0 ? REG_FAIL : REG_OK;
+}
+
+__global__ static void remove_ij(int i, int n, int j, int m, int Q,
+                                 size_t *empty_domains, uint8_t *domains,
+                                 int *domains_size, uint8_t *supp, int *outdeg,
+                                 int *indeg, uint8_t *seed_fwd,
+                                 uint8_t *seed_bwd,
+                                 const int *__restrict__ deltaT) {
+  int tid = threadIdx.x;
+  int stride = blockDim.x;
+
+  if (tid == 0) {
+    domains[(size_t)i * m + j] = 0;
+    domains_size[i]--;
+    if (domains_size[i] <= 0) {
+      ++(*empty_domains);
+    }
+  }
+
+  for (int k = tid; k < Q; k += stride) {
+    size_t supp_idx = ((size_t)i * m + j) * Q + k;
+
+    if (supp[supp_idx]) {
+      supp[supp_idx] = 0;
+
+      int old_out = --outdeg[(size_t)i * Q + k];
+      if (old_out == 1 && i > 0) seed_bwd[k] = 1;
+
+      int q_dst = deltaT[(size_t)j * Q + k];
+      int old_in = atomicSub(&indeg[(size_t)(i + 1) * Q + q_dst], 1);
+
+      if (old_in == 1 && i + 1 < n) seed_fwd[q_dst] = 1;
+    }
+  }
+  return;
 }
 
 __global__ static void forward_layer(int i, int Q, int m,

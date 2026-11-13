@@ -39,10 +39,6 @@ Dfa *dfa_paper_example1(void);
 /* 1 se la stringa word[0..n) e' accettata. */
 int dfa_accepts(const Dfa *d, const int *word, int n);
 
-/* Persistenza in formato testo (per condividere istanze con la parte GPU). */
-int dfa_save(const Dfa *d, const char *path);
-Dfa *dfa_load(const char *path);
-
 #ifdef __cplusplus
 }
 #endif
