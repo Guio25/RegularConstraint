@@ -1,7 +1,8 @@
+#include <assert.h>
+
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
-
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
@@ -322,8 +323,43 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
 
   CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
   size_t empty_domains = 0;
+  int threads = 256;
+  remove_ij<<<1, threads>>>(i, n, j, m, Q, &empty_domains, c->d_domains,
+                            c->d_domsize, c->d_supp, c->d_outdeg, c->d_indeg,
+                            c->d_seed_fwd, c->d_seed_bwd, c->d_deltaT);
 
   return empty_domains > 0 ? REG_FAIL : REG_OK;
+}
+
+__global__ static void cascade(int i, int Q,
+                               const uint8_t *__restrict__ seed_fwd,
+                               uint8_t *__restrict__ seed_bwd,
+                               const int *__restrict__ deltaT) {
+  __shared__ uint32_t frontiers[2][Q];  // riga corrente e successiva
+  __shared__ int current_count;
+  __shared__ int next_count;
+
+  int current_frontiers = 0;
+  int tid = threadIdx.x;
+
+  if (tid == 0) {
+    current_count = 0;
+    next_count = 0;
+  }
+
+  if (blockIdx.x == 0) {  // backward frontier
+    int layer = i;
+    // in futuro potremmo pensare di utilizzare una prefix sum per compattare
+    // l'array potenzilamente sparso seed_fwd seed_fwd
+    for (int q = tid; q < Q; q += blockDim.x) {
+      if (seed_bwd[q]) {
+        frontiers[0][atomicAdd(&current_count, 1)] = q;
+      }
+    }
+    __syncthreads();
+  }
+
+  return;
 }
 
 __global__ static void remove_ij(int i, int n, int j, int m, int Q,
@@ -349,16 +385,16 @@ __global__ static void remove_ij(int i, int n, int j, int m, int Q,
     if (supp[supp_idx]) {
       supp[supp_idx] = 0;
 
-      int old_out = --outdeg[(size_t)i * Q + k];
-      if (old_out == 1 && i > 0) seed_bwd[k] = 1;
+      int out = --outdeg[(size_t)i * Q + k];
+      if (out == 1 && i > 0) seed_bwd[k] = 1;
 
       int q_dst = deltaT[(size_t)j * Q + k];
+      assert(q_dst != UNDEF);
       int old_in = atomicSub(&indeg[(size_t)(i + 1) * Q + q_dst], 1);
 
       if (old_in == 1 && i + 1 < n) seed_fwd[q_dst] = 1;
     }
   }
-  return;
 }
 
 __global__ static void forward_layer(int i, int Q, int m,
@@ -372,7 +408,7 @@ __global__ static void forward_layer(int i, int Q, int m,
   if (k >= Q || j >= m) return;
 
   int q_dst = deltaT[(size_t)j * Q + k];
-  if (reach_cur[k] && domains[(size_t)i * m + j] && q_dst >= 0) {
+  if (reach_cur[k] && domains[(size_t)i * m + j] && q_dst != UNDEF) {
     reach_next[q_dst] = 1;
   }
 }
@@ -387,7 +423,8 @@ __global__ static void backward_layer(
   if (k >= Q || j >= m) return;
 
   int q_dst = deltaT[(size_t)j * Q + k];
-  if (q_dst >= 0 && domains[(size_t)i * m + j] && can_reach_final_next[q_dst]) {
+  if (q_dst != UNDEF && domains[(size_t)i * m + j] &&
+      can_reach_final_next[q_dst]) {
     can_reach_final_cur[k] = 1;
   }
 }
@@ -405,7 +442,7 @@ __global__ static void build_support_graph(
   if (j < m && k < Q) {
     int q_dst = deltaT[(size_t)j * Q + k];
 
-    if (q_dst >= 0 && q_dst < Q && domains[(size_t)i * m + j] &&
+    if (q_dst != UNDEF && q_dst < Q && domains[(size_t)i * m + j] &&
         can_reach_final[(size_t)(i + 1) * Q + q_dst] &&
         reach[(size_t)i * Q + k]) {
       valid = true;
