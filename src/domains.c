@@ -24,12 +24,6 @@ Domains *domains_clone(const Domains *D) {
   return C;
 }
 
-void domains_copy(Domains *dst, const Domains *src) {
-  if (dst->n != src->n || dst->m != src->m)
-    DIE("domains_copy: dimensioni diverse");
-  memcpy(dst->d, src->d, (size_t)src->n * src->m);
-}
-
 int domains_equal(const Domains *A, const Domains *B) {
   return A->n == B->n && A->m == B->m &&
          memcmp(A->d, B->d, (size_t)A->n * A->m) == 0;
