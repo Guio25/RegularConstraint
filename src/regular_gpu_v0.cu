@@ -7,12 +7,7 @@
 #define BX 32
 #define BY 4
 
-typedef struct {
-  uint32_t j;
-  uint32_t k;
-} pred_entry_t;
-
-static_assert(sizeof(pred_entry_t) == 8, "Dimensione inattesa di pred_entry_t");
+typedef uint2 pred_entry_t;
 
 typedef struct {
   const size_t *pred_offset;
@@ -119,8 +114,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       int q_dst = DFA_NEXT(dfa, k, j);
       if (q_dst != UNDEF) {
         size_t pos = cur[q_dst]++;
-        pred_ent[pos].j = (uint32_t)j;
-        pred_ent[pos].k = (uint32_t)k;
+        pred_ent[pos] = make_uint2((uint32_t)j, (uint32_t)k);
       }
     }
   }
@@ -198,8 +192,6 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   CUDA_CHECK(cudaMemcpy(d_predecessors_pred_entries_temp, pred_ent, sz_entries,
                         cudaMemcpyHostToDevice));
 
-  free(d_predecessors_pred_offset_temp);
-  free(d_predecessors_pred_entries_temp);
   free(pred_ent);
   free(pred_off);
 
@@ -406,12 +398,13 @@ __global__ static void cascade(
         size_t begin = __ldg(&pred_offset[q]);
         size_t end = __ldg(&pred_offset[q + 1]);
         for (size_t pred_q = begin + lane; pred_q < end; pred_q += 32) {
-          uint2 entry = __ldg(&pred_entries[p]);
+          uint2 entry = __ldg(&pred_entries[pred_q]);
           uint32_t j = entry.x;
           uint32_t k = entry.y;
           size_t supp_idx = ((size_t)(layer - 1) * m + j) * Q + k;
           if (supp[supp_idx]) {
             supp[supp_idx] = 0;
+            atomicSub(&indeg[(size_t)layer * Q + q], 1);
             int old_outdeg_ik =
                 atomicSub(&outdeg[(size_t)(layer - 1) * Q + k], 1);
             if (old_outdeg_ik == 1) {
