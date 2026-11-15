@@ -409,6 +409,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   const int n = c->n, m = M->nsyms, Q = M->nstates;
 
   CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
+  CUDA_CHECK(cudaMemset(c->d_seed_bwd, 0x00, c->call_bytes));
   size_t ij = (size_t)i * m + j;
 
   uint8_t *d_domain_ij = c->d_domains + ij;
@@ -422,7 +423,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   int *d_domsize_i = c->d_domsize + i;
   int *d_qcount_ij = c->d_qcount + ij;
 
-  int threads = 256;
+  const int threads = 256;
   remove_ij<<<1, threads>>>(
       i,
       n,
@@ -436,7 +437,44 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
       c->d_seed_bwd,
       d_deltaT_j,
       d_qcount_ij);
+
+  CUDA_CHECK(cudaGetLastError());
+
+  size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
+  cascade<<<2, threads, shared_bytes>>>(
+      i,
+      Q,
+      m,
+      n,
+      c->d_domains,
+      c->d_domsize,
+      c->d_seed_fwd,
+      c->d_seed_bwd,
+      c->d_delta,
+      c->d_predecessors.pred_offset,
+      c->d_predecessors.pred_entries,
+      c->d_supp,
+      c->d_outdeg,
+      c->d_indeg,
+      c->d_qcount);
+
+  CUDA_CHECK(cudaGetLastError());
+
+  CUDA_CHECK(
+      cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
+
+  size_t sz_domsize = (size_t)n * sizeof *c->d_domsize;
+  int *h_domsize = (int *)xmalloc(sz_domsize);
+  CUDA_CHECK(
+      cudaMemcpy(h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
+
   int empty_domains = 0;
+
+  for (int i = 0; i < n; ++i) {
+    if (h_domsize[i] == 0) ++empty_domains;
+  }
+
+  free(h_domsize);
 
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -458,7 +496,6 @@ __global__ static void cascade(
     int *indeg,
     int *qcount) {
   extern __shared__ uint32_t frontiers[];
-
   __shared__ int current_count;
   __shared__ int next_count;
 
@@ -470,7 +507,7 @@ __global__ static void cascade(
   }
   __syncthreads();
 
-  if (blockIdx.x == 0) {  // backward frontier
+  if (blockIdx.x == 0) {
     cascade_backward(
         i,
         Q,
