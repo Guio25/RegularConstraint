@@ -17,7 +17,8 @@ typedef struct {
 typedef struct {
   const Dfa *dfa;
   int n;
-  const int *d_deltaT;       /* nstates*nsyms */
+  const int *d_deltaT; /* nstates*nsyms */
+  const int *d_delta;
   const uint8_t *d_is_final; /* nstates, 0/1 */
   uint8_t *d_supp;           /* Q_ij paper*/
   int *d_qcount;             /*n arcs in Q_ij */
@@ -32,23 +33,69 @@ typedef struct {
   void *d_memory;
 } Ctx;
 
-__global__ static void forward_layer(int i, int Q, int m,
-                                     const uint8_t *__restrict__ reach_cur,
-                                     uint8_t *__restrict__ reach_next,
-                                     const uint8_t *__restrict__ domains,
-                                     const int *__restrict__ deltaT);
+__global__ static void cascade(
+    int i,
+    int Q,
+    int m,
+    int n,
+    uint8_t *domains,
+    int *domains_size,
+    const uint8_t *__restrict__ seed_fwd,
+    uint8_t *__restrict__ seed_bwd,
+    const int *__restrict__ delta,
+    const size_t *__restrict__ pred_offset,
+    const uint2 *__restrict__ pred_entries,
+    uint8_t *supp,
+    int *outdeg,
+    int *indeg,
+    int *qcount);
+__global__ static void remove_ij(
+    int i,
+    int n,
+    int Q,
+    uint8_t *domain_ij,
+    int *domsize_i,
+    uint8_t *supp_ij,
+    int *outdeg_i,
+    int *indeg_ip1,
+    uint8_t *seed_fwd,
+    uint8_t *seed_bwd,
+    const int *deltaT_j,
+    int *qcount_ij);
+__global__ static void forward_layer(
+    int i,
+    int Q,
+    int m,
+    const uint8_t *__restrict__ reach_cur,
+    uint8_t *__restrict__ reach_next,
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT);
 __global__ static void backward_layer(
-    int i, int Q, int m, uint8_t *__restrict__ can_reach_final_cur,
+    int i,
+    int Q,
+    int m,
+    uint8_t *__restrict__ can_reach_final_cur,
     const uint8_t *__restrict__ can_reach_final_next,
-    const uint8_t *__restrict__ domains, const int *__restrict__ deltaT);
-__global__ static void build_support_graph(int n, int Q, int m, uint8_t *supp,
-                                           const uint8_t *reach,
-                                           const uint8_t *can_reach_final,
-                                           const uint8_t *domains,
-                                           const int *deltaT, int *qcount,
-                                           int *outdeg, int *indeg);
-__global__ static void apply_filter_domains(int n, int m, uint8_t *domains,
-                                            const int *qcount, int *domsize);
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT);
+__global__ static void build_support_graph(
+    int n,
+    int Q,
+    int m,
+    uint8_t *supp,
+    const uint8_t *__restrict__ reach,
+    const uint8_t *__restrict__ can_reach_final,
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT,
+    int *qcount,
+    int *outdeg,
+    int *indeg);
+__global__ static void apply_filter_domains(
+    int n,
+    int m,
+    uint8_t *domains,
+    const int *qcount,
+    int *domsize);
 
 static void *gpu_v0_create(const Dfa *dfa, int n) {
   int device_count = 0;
@@ -128,6 +175,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   size_t off_offset, off_entries;
   size_t sz_deltaT, sz_domsize;
   size_t off_deltaT, off_domsize;
+  size_t sz_delta, off_delta;
   size_t sz_is_final, sz_domains;
   size_t off_is_final, off_domains;
   size_t call_bytes = 2 * (size_t)Q;
@@ -146,6 +194,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   checked_mul_size(nQ, sizeof(int), &sz_outdeg);
   checked_mul_size(rowsQ, sizeof(int), &sz_indeg);
   checked_mul_size(deltaSize, sizeof(int), &sz_deltaT);
+  checked_mul_size(deltaSize, sizeof(int), &sz_delta);
   checked_mul_size((size_t)n, sizeof(*c->d_domsize), &sz_domsize);
   checked_mul_size((size_t)Q, sizeof(*c->d_is_final), &sz_is_final);
   checked_mul_size(nm, sizeof(*c->d_domains), &sz_domains);
@@ -161,6 +210,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   reserve_region(&offset, sz_offset, ALIGNMENT, &off_offset);
   reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries);
   reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT);
+  reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_delta);
   reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final);
   reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains);
   reserve_region(&offset, call_bytes, ALIGNMENT, &off_call);
@@ -181,16 +231,23 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   c->d_predecessors.pred_offset = (size_t *)(base + off_offset);
   c->d_predecessors.pred_entries = (pred_entry_t *)(base + off_entries);
   c->d_deltaT = (const int *)(base + off_deltaT);
+  c->d_delta = (const int *)(base + off_delta);
   c->d_is_final = (const uint8_t *)(base + off_is_final);
   c->d_domains = (uint8_t *)(base + off_domains);
 
   size_t *d_predecessors_pred_offset_temp = (size_t *)(base + off_offset);
-  CUDA_CHECK(cudaMemcpy(d_predecessors_pred_offset_temp, pred_off, sz_offset,
-                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(
+      d_predecessors_pred_offset_temp,
+      pred_off,
+      sz_offset,
+      cudaMemcpyHostToDevice));
   pred_entry_t *d_predecessors_pred_entries_temp =
       (pred_entry_t *)(base + off_entries);
-  CUDA_CHECK(cudaMemcpy(d_predecessors_pred_entries_temp, pred_ent, sz_entries,
-                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(
+      d_predecessors_pred_entries_temp,
+      pred_ent,
+      sz_entries,
+      cudaMemcpyHostToDevice));
 
   free(pred_ent);
   free(pred_off);
@@ -207,9 +264,12 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       cudaMemcpy(d_deltaT_temp, deltaT, sz_deltaT, cudaMemcpyHostToDevice));
   free(deltaT);
 
+  int *d_delta_temp = (int *)(base + off_delta);
+  CUDA_CHECK(cudaMemcpy(d_delta_temp, delta, sz_delta, cudaMemcpyHostToDevice));
+
   uint8_t *d_is_final_temp = (uint8_t *)(base + off_is_final);
-  CUDA_CHECK(cudaMemcpy(d_is_final_temp, dfa->is_final, sz_is_final,
-                        cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(
+      d_is_final_temp, dfa->is_final, sz_is_final, cudaMemcpyHostToDevice));
 
   return c;
 }
@@ -253,8 +313,11 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   d_reach = (uint8_t *)(base + off_reach);
 
   CUDA_CHECK(cudaMemset(d_reach + M->q0, 1, sizeof(uint8_t)));
-  CUDA_CHECK(cudaMemcpy(d_can_reach_final + ((size_t)n * Q), c->d_is_final,
-                        (size_t)Q, cudaMemcpyDeviceToDevice));
+  CUDA_CHECK(cudaMemcpy(
+      d_can_reach_final + ((size_t)n * Q),
+      c->d_is_final,
+      (size_t)Q,
+      cudaMemcpyDeviceToDevice));
 
   cudaStream_t stream_forward;
   cudaStream_t stream_backward;
@@ -280,7 +343,12 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
     const uint8_t *can_reach_final_next =
         d_can_reach_final + (size_t)(i + 1) * Q;
     backward_layer<<<grid_2d, block, 0, stream_backward>>>(
-        i, Q, m, can_reach_final_cur, can_reach_final_next, c->d_domains,
+        i,
+        Q,
+        m,
+        can_reach_final_cur,
+        can_reach_final_next,
+        c->d_domains,
         c->d_deltaT);
   }
 
@@ -290,8 +358,17 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(cudaStreamSynchronize(stream_backward));
 
   build_support_graph<<<grid_3d, block, 0, stream_build>>>(
-      n, Q, m, c->d_supp, d_reach, d_can_reach_final, c->d_domains, c->d_deltaT,
-      c->d_qcount, c->d_outdeg, c->d_indeg);
+      n,
+      Q,
+      m,
+      c->d_supp,
+      d_reach,
+      d_can_reach_final,
+      c->d_domains,
+      c->d_deltaT,
+      c->d_qcount,
+      c->d_outdeg,
+      c->d_indeg);
   CUDA_CHECK(cudaGetLastError());
 
   dim3 grid_dom((m + BX - 1) / BX, (n + BY - 1) / BY, 1);
@@ -346,29 +423,45 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   int *d_qcount_ij = c->d_qcount + ij;
 
   int threads = 256;
-  remove_ij<<<1, threads>>>(i, n, Q, d_domain_ij, d_domsize_i, d_supp_ij,
-                            d_outdeg_i, d_indeg_ip1, c->d_seed_fwd,
-                            c->d_seed_bwd, d_deltaT_j, d_qcount_ij);
+  remove_ij<<<1, threads>>>(
+      i,
+      n,
+      Q,
+      d_domain_ij,
+      d_domsize_i,
+      d_supp_ij,
+      d_outdeg_i,
+      d_indeg_ip1,
+      c->d_seed_fwd,
+      c->d_seed_bwd,
+      d_deltaT_j,
+      d_qcount_ij);
   int empty_domains = 0;
 
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
 __global__ static void cascade(
-    int i, int Q, int m, uint8_t *domains, int *domains_size,
-    const uint8_t *__restrict__ seed_fwd, uint8_t *__restrict__ seed_bwd,
-    const int *__restrict__ deltaT, const size_t *__restrict__ pred_offset,
-    const uint2 *__restrict__ pred_entries, uint8_t *supp, int *outdeg,
-    int *indeg, int *qcount) {
+    int i,
+    int Q,
+    int m,
+    int n,
+    uint8_t *domains,
+    int *domains_size,
+    const uint8_t *__restrict__ seed_fwd,
+    uint8_t *__restrict__ seed_bwd,
+    const int *__restrict__ delta,
+    const size_t *__restrict__ pred_offset,
+    const uint2 *__restrict__ pred_entries,
+    uint8_t *supp,
+    int *outdeg,
+    int *indeg,
+    int *qcount) {
   extern __shared__ uint32_t frontiers[];
-  uint32_t *frontier[2];
-  frontier[0] = frontiers;
-  frontier[1] = frontiers + Q;
 
   __shared__ int current_count;
   __shared__ int next_count;
 
-  uint8_t current_frontiers = 0;
   int tid = threadIdx.x;
 
   if (tid == 0) {
@@ -378,75 +471,208 @@ __global__ static void cascade(
   __syncthreads();
 
   if (blockIdx.x == 0) {  // backward frontier
-    int layer = i;
-    // in futuro potremmo pensare di utilizzare una prefix sum per compattare
-    // l'array potenzilamente sparso seed_fwd seed_fwd
-    for (int q = tid; q < Q; q += blockDim.x) {
-      if (seed_bwd[q]) {
-        frontier[current_frontiers][atomicAdd(&current_count, 1)] = q;
-      }
-    }
-    __syncthreads();
-
-    while (current_count > 0 && layer > 0) {
-      int lane = threadIdx.x % 32;
-      int warp = threadIdx.x / 32;
-      int num_warps = blockDim.x / 32;
-
-      for (int p = warp; p < current_count; p += num_warps) {
-        uint32_t q = frontier[current_frontiers][p];
-        size_t begin = __ldg(&pred_offset[q]);
-        size_t end = __ldg(&pred_offset[q + 1]);
-        for (size_t pred_q = begin + lane; pred_q < end; pred_q += 32) {
-          uint2 entry = __ldg(&pred_entries[pred_q]);
-          uint32_t j = entry.x;
-          uint32_t k = entry.y;
-          size_t supp_idx = ((size_t)(layer - 1) * m + j) * Q + k;
-          if (supp[supp_idx]) {
-            supp[supp_idx] = 0;
-            atomicSub(&indeg[(size_t)layer * Q + q], 1);
-            int old_outdeg_ik =
-                atomicSub(&outdeg[(size_t)(layer - 1) * Q + k], 1);
-            if (old_outdeg_ik == 1) {
-              frontier[1 - current_frontiers][atomicAdd(&next_count, 1)] = k;
-            }
-            int old_qcount_iminus1j =
-                atomicSub(&qcount[(size_t)(layer - 1) * m + j], 1);
-            if (old_qcount_iminus1j == 1) {
-              domains[(size_t)(layer - 1) * m + j] = 0;
-              atomicSub(&domains_size[layer - 1], 1);
-            }
-          }
-        }
-      }
-      __syncthreads();
-      --layer;
-      for (int k = threadIdx.x; k < Q; k += blockDim.x) {
-        frontier[current_frontiers][k] = 0;
-      }
-      current_frontiers = 1 - current_frontiers;
-      if (tid == 0) {
-        current_count = next_count;
-        next_count = 0;
-      }
-      __syncthreads();
-    }
-    if (layer == 0) {
-    }
+    cascade_backward(
+        i,
+        Q,
+        m,
+        domains,
+        domains_size,
+        seed_bwd,
+        pred_offset,
+        pred_entries,
+        supp,
+        outdeg,
+        indeg,
+        qcount,
+        frontiers,
+        &current_count,
+        &next_count,
+        tid);
   }
 
   if (blockIdx.x == 1) {
-    int layer = i + 1;
+    cascade_forward(
+        i,
+        Q,
+        m,
+        n,
+        domains,
+        domains_size,
+        seed_fwd,
+        delta,
+        outdeg,
+        indeg,
+        qcount,
+        supp,
+        frontiers,
+        &current_count,
+        &next_count,
+        tid);
   }
-
-  return;
 }
 
-__global__ static void remove_ij(int i, int n, int Q, uint8_t *domain_ij,
-                                 int *domsize_i, uint8_t *supp_ij,
-                                 int *outdeg_i, int *indeg_ip1,
-                                 uint8_t *seed_fwd, uint8_t *seed_bwd,
-                                 const int *deltaT_j, int *qcount_ij) {
+__device__ void cascade_forward(
+    int i,
+    int Q,
+    int m,
+    int n,
+    uint8_t *domains,
+    int *domains_size,
+    const uint8_t *__restrict__ seed_fwd,
+    const int *__restrict__ delta,
+    int *outdeg,
+    int *indeg,
+    int *qcount,
+    uint8_t *supp,
+    uint32_t *frontiers,
+    int *current_count,
+    int *next_count,
+    int tid) {
+  int layer = i + 1;
+  uint32_t *frontier[2];
+  frontier[0] = frontiers;
+  frontier[1] = frontiers + Q;
+  uint8_t current_frontiers = 0;
+  for (int q = tid; q < Q; q += blockDim.x) {
+    if (seed_fwd[q]) {
+      frontier[current_frontiers][atomicAdd(current_count, 1)] = q;
+    }
+  }
+  __syncthreads();
+
+  while (current_count > 0 && layer < n) {
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int num_warps = blockDim.x / 32;
+    for (int p = warp; p < *current_count; p += num_warps) {
+      uint32_t q = frontier[current_frontiers][p];
+
+      for (int j = lane; j < m; j += 32) {
+        int q_dst = delta[(size_t)q * m + j];
+
+        // Transizione non definita o stato non valido
+        if (q_dst < 0 || q_dst >= Q) continue;
+
+        size_t supp_idx = ((size_t)layer * m + j) * Q + q;
+
+        if (supp[supp_idx]) {
+          supp[supp_idx] = 0;
+
+          atomicSub(&outdeg[(size_t)layer * Q + q], 1);
+
+          int old_indeg = atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
+
+          if (old_indeg == 1 && layer + 1 < n) {
+            frontier[1 - current_frontiers][atomicAdd(next_count, 1)] = q_dst;
+          }
+
+          int old_qcount = atomicSub(&qcount[(size_t)layer * m + j], 1);
+
+          if (old_qcount == 1) {
+            domains[(size_t)layer * m + j] = 0;
+            atomicSub(&domains_size[layer], 1);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    ++layer;
+    current_frontiers = 1 - current_frontiers;
+    if (tid == 0) {
+      *current_count = *next_count;
+      *next_count = 0;
+    }
+    __syncthreads();
+  }
+}
+
+__device__ void cascade_backward(
+    int i,
+    int Q,
+    int m,
+    uint8_t *domains,
+    int *domains_size,
+    const uint8_t *__restrict__ seed_bwd,
+    const size_t *__restrict__ pred_offset,
+    const uint2 *__restrict__ pred_entries,
+    uint8_t *supp,
+    int *outdeg,
+    int *indeg,
+    int *qcount,
+    uint32_t *frontiers,
+    int *current_count,
+    int *next_count,
+    int tid) {
+  int layer = i;
+  uint32_t *frontier[2];
+  frontier[0] = frontiers;
+  frontier[1] = frontiers + Q;
+  uint8_t current_frontiers = 0;
+
+  // in futuro potremmo pensare di utilizzare una prefix sum per compattare
+  // l'array potenzilamente sparso seed_fwd seed_fwd
+  for (int q = tid; q < Q; q += blockDim.x) {
+    if (seed_bwd[q]) {
+      frontier[current_frontiers][atomicAdd(current_count, 1)] = q;
+    }
+  }
+  __syncthreads();
+
+  while (current_count > 0 && layer > 0) {
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int num_warps = blockDim.x / 32;
+
+    for (int p = warp; p < *current_count; p += num_warps) {
+      uint32_t q = frontier[current_frontiers][p];
+      size_t begin = __ldg(&pred_offset[q]);
+      size_t end = __ldg(&pred_offset[q + 1]);
+      for (size_t pred_q = begin + lane; pred_q < end; pred_q += 32) {
+        uint2 entry = __ldg(&pred_entries[pred_q]);
+        uint32_t j = entry.x;
+        uint32_t k = entry.y;
+        size_t supp_idx = ((size_t)(layer - 1) * m + j) * Q + k;
+        if (supp[supp_idx]) {
+          supp[supp_idx] = 0;
+          atomicSub(&indeg[(size_t)layer * Q + q], 1);
+          int old_outdeg_ik =
+              atomicSub(&outdeg[(size_t)(layer - 1) * Q + k], 1);
+          if (old_outdeg_ik == 1) {
+            frontier[1 - current_frontiers][atomicAdd(next_count, 1)] = k;
+          }
+          int old_qcount_iminus1j =
+              atomicSub(&qcount[(size_t)(layer - 1) * m + j], 1);
+          if (old_qcount_iminus1j == 1) {
+            domains[(size_t)(layer - 1) * m + j] = 0;
+            atomicSub(&domains_size[layer - 1], 1);
+          }
+        }
+      }
+    }
+    __syncthreads();
+    --layer;
+    current_frontiers = 1 - current_frontiers;
+    if (tid == 0) {
+      *current_count = *next_count;
+      *next_count = 0;
+    }
+    __syncthreads();
+  }
+}
+
+__global__ static void remove_ij(
+    int i,
+    int n,
+    int Q,
+    uint8_t *domain_ij,
+    int *domsize_i,
+    uint8_t *supp_ij,
+    int *outdeg_i,
+    int *indeg_ip1,
+    uint8_t *seed_fwd,
+    uint8_t *seed_bwd,
+    const int *deltaT_j,
+    int *qcount_ij) {
   int tid = threadIdx.x;
   int stride = blockDim.x;
 
@@ -474,11 +700,14 @@ __global__ static void remove_ij(int i, int n, int Q, uint8_t *domain_ij,
   }
 }
 
-__global__ static void forward_layer(int i, int Q, int m,
-                                     const uint8_t *__restrict__ reach_cur,
-                                     uint8_t *__restrict__ reach_next,
-                                     const uint8_t *__restrict__ domains,
-                                     const int *__restrict__ deltaT) {
+__global__ static void forward_layer(
+    int i,
+    int Q,
+    int m,
+    const uint8_t *__restrict__ reach_cur,
+    uint8_t *__restrict__ reach_next,
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -491,9 +720,13 @@ __global__ static void forward_layer(int i, int Q, int m,
 }
 
 __global__ static void backward_layer(
-    int i, int Q, int m, uint8_t *__restrict__ can_reach_final_cur,
+    int i,
+    int Q,
+    int m,
+    uint8_t *__restrict__ can_reach_final_cur,
     const uint8_t *__restrict__ can_reach_final_next,
-    const uint8_t *__restrict__ domains, const int *__restrict__ deltaT) {
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT) {
   int k = blockIdx.x * blockDim.x + threadIdx.x;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
 
@@ -507,10 +740,17 @@ __global__ static void backward_layer(
 }
 
 __global__ static void build_support_graph(
-    int n, int Q, int m, uint8_t *supp, const uint8_t *__restrict__ reach,
+    int n,
+    int Q,
+    int m,
+    uint8_t *supp,
+    const uint8_t *__restrict__ reach,
     const uint8_t *__restrict__ can_reach_final,
-    const uint8_t *__restrict__ domains, const int *__restrict__ deltaT,
-    int *qcount, int *outdeg, int *indeg) {
+    const uint8_t *__restrict__ domains,
+    const int *__restrict__ deltaT,
+    int *qcount,
+    int *outdeg,
+    int *indeg) {
   int i = blockIdx.z;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
   int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -538,8 +778,12 @@ __global__ static void build_support_graph(
   if (lane_id == 0 && count > 0) atomicAdd(&qcount[(size_t)i * m + j], count);
 }
 
-__global__ static void apply_filter_domains(int n, int m, uint8_t *domains,
-                                            const int *qcount, int *domsize) {
+__global__ static void apply_filter_domains(
+    int n,
+    int m,
+    uint8_t *domains,
+    const int *qcount,
+    int *domsize) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   int i = blockIdx.y * blockDim.y + threadIdx.y;
 
