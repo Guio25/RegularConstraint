@@ -1,0 +1,19 @@
+{
+    "configurations": [
+        {
+            "name": "CUDA",
+            "compilerPath": "/usr/local/cuda-12.8/bin/nvcc",
+            "includePath": [
+                "${workspaceFolder}/**",
+                "/usr/local/cuda/include"
+            ],
+            "defines": [
+                "__CUDACC__"
+            ],
+            "cStandard": "gnu17",
+            "cppStandard": "gnu++17",
+            "intelliSenseMode": "linux-gcc-x64"
+        }
+    ],
+    "version": 4
+}
