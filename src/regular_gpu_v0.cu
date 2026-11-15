@@ -25,6 +25,7 @@ typedef struct {
   int *d_outdeg;             /* arcs uscenti (i,k) */
   int *d_indeg;              /* arcs entranti in (i,k)  */
   int *d_domsize;            /* numero di valori presenti in dom[i] */
+  int *h_domsize;
   uint8_t *d_seed_fwd;
   uint8_t *d_seed_bwd;
   size_t call_bytes;
@@ -33,22 +34,6 @@ typedef struct {
   void *d_memory;
 } Ctx;
 
-__global__ static void cascade(
-    int i,
-    int Q,
-    int m,
-    int n,
-    uint8_t *domains,
-    int *domains_size,
-    const uint8_t *__restrict__ seed_fwd,
-    uint8_t *__restrict__ seed_bwd,
-    const int *__restrict__ delta,
-    const size_t *__restrict__ pred_offset,
-    const uint2 *__restrict__ pred_entries,
-    uint8_t *supp,
-    int *outdeg,
-    int *indeg,
-    int *qcount);
 __global__ static void remove_ij(
     int i,
     int n,
@@ -104,6 +89,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   if (err != cudaSuccess || device_count == 0) {
     return NULL;
   }
+
   Ctx *c = (Ctx *)xcalloc(1, sizeof(*c));
   int Q = dfa->nstates;
   int m = dfa->nsyms;
@@ -121,6 +107,23 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
 
   if (n > prop.maxGridSize[2]) {
     DIE("gpu_v0_create: Il numero di variabili supera la capacità della GPU");
+  }
+
+  size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
+
+  cudaFuncAttributes attr;
+  CUDA_CHECK(cudaFuncGetAttributes(&attr, cascade));
+
+  size_t total_shared = shared_bytes + attr.sharedSizeBytes;
+
+  if (total_shared > (size_t)prop.sharedMemPerBlock) {
+    if (total_shared > (size_t)prop.sharedMemPerBlockOptin)
+      DIE("Shared memory richiesta superiore al limite della GPU");
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        cascade,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)shared_bytes));
   }
 
   c->dfa = dfa;
@@ -165,6 +168,9 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
       }
     }
   }
+  for (int q = 0; q < Q; ++q) {
+    assert(cur[q] == pred_off[q + 1]);
+  }
   free(cur);
 
   size_t sz_supp;
@@ -199,7 +205,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   checked_mul_size((size_t)Q, sizeof(*c->d_is_final), &sz_is_final);
   checked_mul_size(nm, sizeof(*c->d_domains), &sz_domains);
   checked_mul_size((size_t)Q + 1, sizeof(size_t), &sz_offset);
-  checked_mul_size(pred_off[Q], sizeof(uint64_t), &sz_entries);
+  checked_mul_size(pred_off[Q], sizeof(pred_entry_t), &sz_entries);
 
   /* Costruzione del layout */
   reserve_region(&offset, sz_supp, ALIGNMENT, &off_supp);
@@ -270,6 +276,8 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   uint8_t *d_is_final_temp = (uint8_t *)(base + off_is_final);
   CUDA_CHECK(cudaMemcpy(
       d_is_final_temp, dfa->is_final, sz_is_final, cudaMemcpyHostToDevice));
+
+  c->h_domsize = (int *)xmalloc(sz_domsize);
 
   return c;
 }
@@ -381,17 +389,16 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
   size_t sz_domsize = (size_t)n * sizeof *c->d_domsize;
-  int *h_domsize = (int *)xmalloc(sz_domsize);
-  CUDA_CHECK(
-      cudaMemcpy(h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(
+      c->h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
 
   int empty_domains = 0;
 
   for (int i = 0; i < n; ++i) {
-    if (h_domsize[i] == 0) ++empty_domains;
+    if (c->h_domsize[i] == 0) ++empty_domains;
   }
 
-  free(h_domsize);
+  free(c->h_domsize);
   CUDA_CHECK(cudaFree(d_block_memory));
 
   CUDA_CHECK(cudaStreamDestroy(stream_forward));
@@ -407,9 +414,11 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   if (dom->n != c->n || dom->m != c->dfa->nsyms)
     DIE("gpu_v0_filter: dimensioni dominio/automa incoerenti");
   const int n = c->n, m = M->nsyms, Q = M->nstates;
+  if (i < 0 || i >= n || j < 0 || j >= m)
+    DIE("gpu_v0_remove_value: indici fuori dai limiti");
 
+  // set zero to both seed_fwd and seed_bwd
   CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
-  CUDA_CHECK(cudaMemset(c->d_seed_bwd, 0x00, c->call_bytes));
   size_t ij = (size_t)i * m + j;
 
   uint8_t *d_domain_ij = c->d_domains + ij;
@@ -464,17 +473,14 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
   size_t sz_domsize = (size_t)n * sizeof *c->d_domsize;
-  int *h_domsize = (int *)xmalloc(sz_domsize);
-  CUDA_CHECK(
-      cudaMemcpy(h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(
+      c->h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
 
   int empty_domains = 0;
 
   for (int i = 0; i < n; ++i) {
-    if (h_domsize[i] == 0) ++empty_domains;
+    if (c->h_domsize[i] == 0) ++empty_domains;
   }
-
-  free(h_domsize);
 
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -484,17 +490,17 @@ __global__ static void cascade(
     int Q,
     int m,
     int n,
-    uint8_t *domains,
-    int *domains_size,
+    uint8_t *__restrict__ domains,
+    int *__restrict__ domains_size,
     const uint8_t *__restrict__ seed_fwd,
-    uint8_t *__restrict__ seed_bwd,
+    const uint8_t *__restrict__ seed_bwd,
     const int *__restrict__ delta,
     const size_t *__restrict__ pred_offset,
     const uint2 *__restrict__ pred_entries,
-    uint8_t *supp,
-    int *outdeg,
-    int *indeg,
-    int *qcount) {
+    uint8_t *__restrict__ supp,
+    int *__restrict__ outdeg,
+    int *__restrict__ indeg,
+    int *__restrict__ qcount) {
   extern __shared__ uint32_t frontiers[];
   __shared__ int current_count;
   __shared__ int next_count;
@@ -553,17 +559,17 @@ __device__ void cascade_forward(
     int Q,
     int m,
     int n,
-    uint8_t *domains,
-    int *domains_size,
+    uint8_t *__restrict__ domains,
+    int *__restrict__ domains_size,
     const uint8_t *__restrict__ seed_fwd,
     const int *__restrict__ delta,
-    int *outdeg,
-    int *indeg,
-    int *qcount,
-    uint8_t *supp,
-    uint32_t *frontiers,
-    int *current_count,
-    int *next_count,
+    int *__restrict__ outdeg,
+    int *__restrict__ indeg,
+    int *__restrict__ qcount,
+    uint8_t *__restrict__ supp,
+    uint32_t *__restrict__ frontiers,
+    int *__restrict__ current_count,
+    int *__restrict__ next_count,
     int tid) {
   int layer = i + 1;
   uint32_t *frontier[2];
@@ -577,7 +583,7 @@ __device__ void cascade_forward(
   }
   __syncthreads();
 
-  while (current_count > 0 && layer < n) {
+  while (*current_count > 0 && layer < n) {
     int lane = threadIdx.x % 32;
     int warp = threadIdx.x / 32;
     int num_warps = blockDim.x / 32;
@@ -627,18 +633,18 @@ __device__ void cascade_backward(
     int i,
     int Q,
     int m,
-    uint8_t *domains,
-    int *domains_size,
+    uint8_t *__restrict__ domains,
+    int *__restrict__ domains_size,
     const uint8_t *__restrict__ seed_bwd,
     const size_t *__restrict__ pred_offset,
     const uint2 *__restrict__ pred_entries,
-    uint8_t *supp,
-    int *outdeg,
-    int *indeg,
-    int *qcount,
-    uint32_t *frontiers,
-    int *current_count,
-    int *next_count,
+    uint8_t *__restrict__ supp,
+    int *__restrict__ outdeg,
+    int *__restrict__ indeg,
+    int *__restrict__ qcount,
+    uint32_t *__restrict__ frontiers,
+    int *__restrict__ current_count,
+    int *__restrict__ next_count,
     int tid) {
   int layer = i;
   uint32_t *frontier[2];
@@ -655,7 +661,7 @@ __device__ void cascade_backward(
   }
   __syncthreads();
 
-  while (current_count > 0 && layer > 0) {
+  while (*current_count > 0 && layer > 0) {
     int lane = threadIdx.x % 32;
     int warp = threadIdx.x / 32;
     int num_warps = blockDim.x / 32;
@@ -701,15 +707,15 @@ __global__ static void remove_ij(
     int i,
     int n,
     int Q,
-    uint8_t *domain_ij,
-    int *domsize_i,
-    uint8_t *supp_ij,
-    int *outdeg_i,
-    int *indeg_ip1,
-    uint8_t *seed_fwd,
-    uint8_t *seed_bwd,
-    const int *deltaT_j,
-    int *qcount_ij) {
+    uint8_t *__restrict__ domain_ij,
+    int *__restrict__ domsize_i,
+    uint8_t *__restrict__ supp_ij,
+    int *__restrict__ outdeg_i,
+    int *__restrict__ indeg_ip1,
+    uint8_t *__restrict__ seed_fwd,
+    uint8_t *__restrict__ seed_bwd,
+    const int *__restrict__ deltaT_j,
+    int *__restrict__ qcount_ij) {
   int tid = threadIdx.x;
   int stride = blockDim.x;
 
@@ -780,14 +786,14 @@ __global__ static void build_support_graph(
     int n,
     int Q,
     int m,
-    uint8_t *supp,
+    uint8_t *__restrict__ supp,
     const uint8_t *__restrict__ reach,
     const uint8_t *__restrict__ can_reach_final,
     const uint8_t *__restrict__ domains,
     const int *__restrict__ deltaT,
-    int *qcount,
-    int *outdeg,
-    int *indeg) {
+    int *__restrict__ qcount,
+    int *__restrict__ outdeg,
+    int *__restrict__ indeg) {
   int i = blockIdx.z;
   int j = blockIdx.y * blockDim.y + threadIdx.y;
   int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -818,9 +824,9 @@ __global__ static void build_support_graph(
 __global__ static void apply_filter_domains(
     int n,
     int m,
-    uint8_t *domains,
-    const int *qcount,
-    int *domsize) {
+    uint8_t *__restrict__ domains,
+    const int *__restrict__ qcount,
+    int *__restrict__ domsize) {
   int j = blockIdx.x * blockDim.x + threadIdx.x;
   int i = blockIdx.y * blockDim.y + threadIdx.y;
 
