@@ -32,8 +32,10 @@ static void test_paper_example(void) {
 }
 
 static void test_impl_random(const RegularImpl *impl, int trials) {
-  printf("[test] %s: %d istanze casuali (filter + remove_value)\n", impl->name,
-         trials);
+  printf(
+      "[test] %s: %d istanze casuali (filter + remove_value)\n",
+      impl->name,
+      trials);
   Rng rng;
   rng_seed(&rng, 12345);
   for (int t = 0; t < trials; t++) {
@@ -41,27 +43,42 @@ static void test_impl_random(const RegularImpl *impl, int trials) {
         n = 1 + rng_int(&rng, 6);
     Dfa *M = dfa_random(Q, m, 0.3, 0.5, &rng);
     Domains *D = domains_create(n, m);
+    printf("[trial %d]: n=%d m=%d\n", t, n, m);
+    fflush(stdout);
     domains_randomize(D, &rng, 0.75);
 
     void *ctx = impl->create(M, n);
     Domains *got = domains_clone(D), *want = domains_clone(D);
+    printf("[trial %d] prima di filter\n", t);
+    fflush(stdout);
     RegStatus sg = impl->filter(ctx, got), sw = brute_filter(M, want);
+    printf(
+        "[trial %d] dopo filter: vincolo soddisfacibile? GPU=%d CPU=%d\n",
+        t,
+        sg,
+        sw);
+    fflush(stdout);
     CHECK(sg == sw, "trial %d: stato diverso (impl=%d, oracolo=%d)", t, sg, sw);
     if (sg == REG_OK && sw == REG_OK) {
-      CHECK(domains_equal(got, want), "trial %d: domini diversi dopo filter",
-            t);
+      CHECK(
+          domains_equal(got, want), "trial %d: domini diversi dopo filter", t);
 
       /* rimuove valori a caso uno alla volta e ricontrolla ogni volta */
       for (int step = 0; step < 4 && sw == REG_OK; step++) {
         int i = rng_int(&rng, n), j = rng_int(&rng, m);
         if (!DOM(got, i, j)) continue;
+        printf("[trial %d step %d] remove(%d,%d)\n", t, step, i, j);
+        fflush(stdout);
         sg = impl->remove_value(ctx, got, i, j);
         DOM(want, i, j) = 0;
         sw = brute_filter(M, want);
         CHECK(sg == sw, "trial %d step %d: stato diverso", t, step);
         if (sg == REG_OK && sw == REG_OK)
-          CHECK(domains_equal(got, want), "trial %d step %d: domini diversi", t,
-                step);
+          CHECK(
+              domains_equal(got, want),
+              "trial %d step %d: domini diversi",
+              t,
+              step);
       }
     }
     impl->destroy(ctx);

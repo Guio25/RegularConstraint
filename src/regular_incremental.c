@@ -110,8 +110,8 @@ static bool remove_dom_value(Ctx *c, Domains *dom, int i, int j) {
   return true;
 }
 
-static void next_generation(unsigned int *mark, const int Q,
-                            unsigned int *generation) {
+static void
+next_generation(unsigned int *mark, const int Q, unsigned int *generation) {
   if (*generation == UINT_MAX) {
     memset(mark, 0, Q * sizeof *mark);
     *generation = 1;
@@ -260,7 +260,8 @@ static RegStatus inc_filter(void *p, Domains *dom) {
           if (!arc_alloc(c, &arc_id))
             DIE("allocazione arco rappresentante stato partenza %d e simbolo "
                 "%d fallita",
-                qk, j);
+                qk,
+                j);
           Arc *arc_qkj = &c->arcs[arc_id];
           arc_qkj->vj = j;
           arc_qkj->q_src = qk;
@@ -423,6 +424,11 @@ static void cpu_timer_start(void) { t_start = now_sec(); }
 static double cpu_timer_end(void) { return now_sec() - t_start; }
 
 const RegularImpl regular_incremental = {
-    "cpu_incremental", inc_create,      inc_filter,    inc_remove_value,
-    inc_destroy,       cpu_timer_start, cpu_timer_end,
+    "cpu_incremental",
+    inc_create,
+    inc_filter,
+    inc_remove_value,
+    inc_destroy,
+    cpu_timer_start,
+    cpu_timer_end,
 };
