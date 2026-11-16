@@ -46,11 +46,9 @@ int main(int argc, char **argv) {
           unavailable = 1;
           break;
         }
-        // double t0 = now_sec();
         impl->timer_start();
         RegStatus st = impl->filter(ctx, D);
         double dt = impl->timer_end();
-        // double dt = now_sec() - t0;
         if (st == REG_OK) {
           t_filter += dt; /* si contano solo le istanze valide */
           break;
@@ -66,10 +64,12 @@ int main(int argc, char **argv) {
         if (M) dfa_free(M);
         if (D) domains_free(D);
         if (unavailable) break;
-        fprintf(stderr,
-                "# %s: nessuna istanza valida dopo 100 tentativi (ripetizione "
-                "%d)\n",
-                impl->name, r);
+        fprintf(
+            stderr,
+            "# %s: nessuna istanza valida dopo 100 tentativi (ripetizione "
+            "%d)\n",
+            impl->name,
+            r);
         continue;
       }
       done++;
@@ -91,7 +91,7 @@ int main(int argc, char **argv) {
           }
 
         /* assegnamento = rimuovere tutti gli altri valori del dominio */
-        double t0 = now_sec();
+        impl->timer_start();
         for (int j = 0; j < m; j++) {
           if (j == keep || !DOM(D, i, j)) continue;
           n_rem++;
@@ -101,13 +101,14 @@ int main(int argc, char **argv) {
             break;
           }
         }
-        t_assign += now_sec() - t0;
+        t_assign += impl->timer_end();
         n_assign++;
       }
       if (failed)
-        fprintf(stderr,
-                "# %s: ANOMALIA: vincolo fallito durante un assegnamento\n",
-                impl->name);
+        fprintf(
+            stderr,
+            "# %s: ANOMALIA: vincolo fallito durante un assegnamento\n",
+            impl->name);
 
       impl->destroy(ctx);
       dfa_free(M);
@@ -117,9 +118,16 @@ int main(int argc, char **argv) {
       fprintf(stderr, "# %s: non disponibile, saltata\n", impl->name);
       continue;
     }
-    printf("%s,%d,%d,%d,%d,%.4f,%.3f,%.3f\n", impl->name, n, m, Q, done,
-           1e3 * t_filter / done, n_assign ? 1e6 * t_assign / n_assign : 0.0,
-           n_rem ? 1e6 * t_assign / n_rem : 0.0);
+    printf(
+        "%s,%d,%d,%d,%d,%.4f,%.3f,%.3f\n",
+        impl->name,
+        n,
+        m,
+        Q,
+        done,
+        1e3 * t_filter / done,
+        n_assign ? 1e6 * t_assign / n_assign : 0.0,
+        n_rem ? 1e6 * t_assign / n_rem : 0.0);
   }
   return 0;
 }

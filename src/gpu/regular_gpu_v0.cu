@@ -3,9 +3,32 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
+#include "timing.h"
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
+
+static double gpu_elapsed = 0.0;
+
+static void gpu_timer_start(void) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  gpu_elapsed = 0.0;
+}
+
+static double gpu_timer_begin(void) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  return now_sec();
+}
+
+static void gpu_timer_accumulate(double t0) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  gpu_elapsed += now_sec() - t0;
+}
+
+static double gpu_timer_end(void) {
+  CUDA_CHECK(cudaDeviceSynchronize());
+  return gpu_elapsed;
+}
 
 typedef uint2 pred_entry_t;
 
@@ -381,6 +404,8 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   reserve_region(&offset, sz_layers, ALIGNMENT, &off_can_reach_final);
   reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach);
 
+  double t0 = gpu_timer_begin();
+
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
   CUDA_CHECK(cudaMemset(d_block_memory, 0x00, offset));
 
@@ -456,6 +481,7 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
+  gpu_timer_accumulate(t0);
   CUDA_CHECK(cudaFree(d_block_memory));
 
   CUDA_CHECK(cudaStreamDestroy(stream_forward));
@@ -476,6 +502,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
     DIE("gpu_v0_remove_value: indici fuori dai limiti");
 
   // set zero to both seed_fwd and seed_bwd
+  double t0 = gpu_timer_begin();
   CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
   size_t ij = (size_t)i * m + j;
 
@@ -529,6 +556,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   CUDA_CHECK(
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
+  gpu_timer_accumulate(t0);
   int empty_domains = count_empty_domains(c);
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -917,4 +945,6 @@ extern "C" const RegularImpl regular_gpu_v0 = {
     gpu_v0_filter,
     gpu_v0_remove_value,
     gpu_v0_destroy,
+    gpu_timer_start,
+    gpu_timer_end,
 };

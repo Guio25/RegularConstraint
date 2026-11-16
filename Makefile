@@ -1,6 +1,11 @@
 
 # Makefile - build CPU e CUDA
-
+ARG1 ?= 50
+ARG2 ?= 10
+ARG3 ?= 40
+ARG4 ?= 30
+ARG5 ?= 20
+ARG6 ?= 1
 CC      ?= gcc
 NVCC    ?= nvcc
 
@@ -92,8 +97,7 @@ test: $(BIN_DIR)/test_regular
 
 # Benchmark
 bench: $(BIN_DIR)/bench
-	./$< 50 10 40 30 20 1
-
+	./$< $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6)
 # Build CUDA
 gpu:
 	$(MAKE) USE_CUDA=1 all
@@ -104,8 +108,7 @@ gpu-test:
 
 # Benchmark CUDA
 gpu-bench:
-	$(MAKE) USE_CUDA=1 bench
-
+	$(MAKE) USE_CUDA=1 bench ARG1=$(ARG1) ARG2=$(ARG2) ARG3=$(ARG3) ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6)
 # Pulizia
 clean:
 	rm -rf build bin

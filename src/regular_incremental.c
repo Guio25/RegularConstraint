@@ -13,6 +13,14 @@
 
 #define CPU_ALIGNMENT ((size_t)_Alignof(max_align_t))
 
+static double t_elapsed;
+
+static void cpu_timer_start(void) { t_elapsed = 0.0; }
+
+static void cpu_timer_add(double start) { t_elapsed += now_sec() - start; }
+
+static double cpu_timer_end(void) { return t_elapsed; }
+
 typedef struct Arc Arc;
 typedef size_t ArcId;
 
@@ -243,6 +251,8 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   stateset_add(&current, M->q0);
   unsigned int generation = 1;
 
+  double t0 = now_sec();
+
   for (int i = 0; i < n; i++) {
     for (int j = 0; j < m; j++) {
       if (!DOM(dom, i, j)) continue;
@@ -279,10 +289,6 @@ static RegStatus inc_filter(void *p, Domains *dom) {
   }
 
   /* backward: */
-  free(mark);
-  mark = NULL;
-  stateset_free(&current);
-  stateset_free(&next);
   for (int i = n - 1; i >= 0; i--) {
     size_t curr_base = (size_t)(i % 2) * Q;
     size_t next_base = (size_t)((i + 1) % 2) * Q;
@@ -315,6 +321,12 @@ static RegStatus inc_filter(void *p, Domains *dom) {
       if (Qij->len == 0) remove_dom_value(c, dom, i, j);
     }
   }
+
+  cpu_timer_add(t0);
+  free(mark);
+  mark = NULL;
+  stateset_free(&current);
+  stateset_free(&next);
   free(alive);
   return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -353,7 +365,10 @@ static RegStatus inc_remove_value(void *p, Domains *dom, int i, int j) {
   if (dom->n != c->n || dom->m != c->dfa->nsyms)
     DIE("rc_filter: dimensioni dominio/automa incoerenti");
 
+  double t0 = now_sec();
   if (remove_dom_value(c, dom, i, j)) propagate(c, dom, i, j);
+  cpu_timer_add(t0);
+
   return c->empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
@@ -416,12 +431,6 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
     }
   }
 }
-
-static double t_start;
-
-static void cpu_timer_start(void) { t_start = now_sec(); }
-
-static double cpu_timer_end(void) { return now_sec() - t_start; }
 
 const RegularImpl regular_incremental = {
     "cpu_incremental",
