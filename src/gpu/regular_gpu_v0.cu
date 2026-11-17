@@ -3,72 +3,10 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
+#include "regular_gpu_v0.h"
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
-
-static cudaEvent_t start_evt = NULL;
-static cudaEvent_t stop_evt = NULL;
-static double gpu_elapsed = 0.0;
-
-static void gpu_timer_start(void) {
-  // Inizializza gli eventi la prima volta che vengono usati
-  if (!start_evt) {
-    CUDA_CHECK(cudaEventCreate(&start_evt));
-    CUDA_CHECK(cudaEventCreate(&stop_evt));
-  }
-  gpu_elapsed = 0.0;
-}
-
-static double gpu_timer_begin(void) {
-  if (!start_evt) {
-    CUDA_CHECK(cudaEventCreate(&start_evt));
-    CUDA_CHECK(cudaEventCreate(&stop_evt));
-  }
-  CUDA_CHECK(cudaEventRecord(start_evt, 0));
-  return 0.0;
-}
-
-static void gpu_timer_accumulate(double t0) {
-  (void)t0;
-
-  CUDA_CHECK(cudaEventRecord(stop_evt, 0));
-  CUDA_CHECK(cudaEventSynchronize(stop_evt));
-
-  float milliseconds = 0.0f;
-  CUDA_CHECK(cudaEventElapsedTime(&milliseconds, start_evt, stop_evt));
-
-  gpu_elapsed += (double)milliseconds / 1000.0;
-}
-
-static double gpu_timer_end(void) { return gpu_elapsed; }
-
-typedef uint2 pred_entry_t;
-
-typedef struct {
-  const size_t *pred_offset;
-  const pred_entry_t *pred_entries;
-} Predecessors;
-
-typedef struct {
-  const Dfa *dfa;
-  int n;
-  const int *d_deltaT; /* nstates*nsyms */
-  const int *d_delta;
-  const uint8_t *d_is_final; /* nstates, 0/1 */
-  uint8_t *d_supp;           /* Q_ij paper*/
-  int *d_qcount;             /*n arcs in Q_ij */
-  int *d_outdeg;             /* arcs uscenti (i,k) */
-  int *d_indeg;              /* arcs entranti in (i,k)  */
-  int *d_domsize;            /* numero di valori presenti in dom[i] */
-  int *h_domsize;
-  uint8_t *d_seed_fwd;
-  uint8_t *d_seed_bwd;
-  size_t call_bytes;
-  Predecessors d_predecessors;
-  uint8_t *d_domains;
-  void *d_memory;
-} Ctx;
 
 static int count_empty_domains(Ctx *c) {
   const int n = c->n;
@@ -185,7 +123,7 @@ __global__ static void apply_filter_domains(
     const int *qcount,
     int *domsize);
 
-static void *gpu_v0_create(const Dfa *dfa, int n) {
+void *gpu_v0_create(const Dfa *dfa, int n) {
   int device_count = 0;
   cudaError_t err = cudaGetDeviceCount(&device_count);
 
@@ -385,7 +323,7 @@ static void *gpu_v0_create(const Dfa *dfa, int n) {
   return c;
 }
 
-static void gpu_v0_destroy(void *p) {
+void gpu_v0_destroy(void *p) {
   Ctx *c = (Ctx *)p;
   if (c == NULL) return;
 
@@ -395,7 +333,7 @@ static void gpu_v0_destroy(void *p) {
   return;
 }
 
-static RegStatus gpu_v0_filter(void *p, Domains *dom) {
+RegStatus gpu_v0_filter(void *p, Domains *dom) {
   Ctx *c = (Ctx *)p;
   const Dfa *M = c->dfa;
   const int n = c->n, m = M->nsyms, Q = M->nstates;
@@ -640,30 +578,6 @@ __global__ static void cascade(
   }
 }
 
-__device__ __forceinline__ int
-warp_aggregated_reserve(int *counter, bool predicate, int lane) {
-  const unsigned FULL_MASK = 0xffffffffu;
-
-  unsigned mask = __ballot_sync(FULL_MASK, predicate);
-
-  if (mask == 0) return -1;
-
-  int leader = __ffs(mask) - 1;
-
-  int count = __popc(mask);
-
-  int base = 0;
-
-  if (lane == leader) base = atomicAdd(counter, count);
-
-  base = __shfl_sync(FULL_MASK, base, leader);
-
-  unsigned lower_mask = (1u << lane) - 1u;
-  int rank = __popc(mask & lower_mask);
-
-  return base + rank;
-}
-
 __device__ void cascade_forward(
     int i,
     int Q,
@@ -865,7 +779,7 @@ __device__ void cascade_backward(
     __syncthreads();
   }
 }
-__global__ static void remove_ij(
+__global__ void remove_ij(
     int i,
     int n,
     int Q,
