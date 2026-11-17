@@ -8,27 +8,41 @@
 #define BX 32
 #define BY 4
 
+static cudaEvent_t start_evt = NULL;
+static cudaEvent_t stop_evt = NULL;
 static double gpu_elapsed = 0.0;
 
 static void gpu_timer_start(void) {
-  CUDA_CHECK(cudaDeviceSynchronize());
+  // Inizializza gli eventi la prima volta che vengono usati
+  if (!start_evt) {
+    CUDA_CHECK(cudaEventCreate(&start_evt));
+    CUDA_CHECK(cudaEventCreate(&stop_evt));
+  }
   gpu_elapsed = 0.0;
 }
 
 static double gpu_timer_begin(void) {
-  CUDA_CHECK(cudaDeviceSynchronize());
-  return now_sec();
+  if (!start_evt) {
+    CUDA_CHECK(cudaEventCreate(&start_evt));
+    CUDA_CHECK(cudaEventCreate(&stop_evt));
+  }
+  CUDA_CHECK(cudaEventRecord(start_evt, 0));
+  return 0.0;
 }
 
 static void gpu_timer_accumulate(double t0) {
-  CUDA_CHECK(cudaDeviceSynchronize());
-  gpu_elapsed += now_sec() - t0;
+  (void)t0;
+
+  CUDA_CHECK(cudaEventRecord(stop_evt, 0));
+  CUDA_CHECK(cudaEventSynchronize(stop_evt));
+
+  float milliseconds = 0.0f;
+  CUDA_CHECK(cudaEventElapsedTime(&milliseconds, start_evt, stop_evt));
+
+  gpu_elapsed += (double)milliseconds / 1000.0;
 }
 
-static double gpu_timer_end(void) {
-  CUDA_CHECK(cudaDeviceSynchronize());
-  return gpu_elapsed;
-}
+static double gpu_timer_end(void) { return gpu_elapsed; }
 
 typedef uint2 pred_entry_t;
 
@@ -404,8 +418,7 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   reserve_region(&offset, sz_layers, ALIGNMENT, &off_can_reach_final);
   reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach);
 
-  double t0 = gpu_timer_begin();
-
+  gpu_timer_begin();
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
   CUDA_CHECK(cudaMemset(d_block_memory, 0x00, offset));
 
@@ -481,7 +494,7 @@ static RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
-  gpu_timer_accumulate(t0);
+  gpu_timer_accumulate(0);
   CUDA_CHECK(cudaFree(d_block_memory));
 
   CUDA_CHECK(cudaStreamDestroy(stream_forward));
@@ -502,7 +515,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
     DIE("gpu_v0_remove_value: indici fuori dai limiti");
 
   // set zero to both seed_fwd and seed_bwd
-  double t0 = gpu_timer_begin();
+  gpu_timer_begin();
   CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
   size_t ij = (size_t)i * m + j;
 
@@ -556,7 +569,7 @@ static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
   CUDA_CHECK(
       cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
 
-  gpu_timer_accumulate(t0);
+  gpu_timer_accumulate(0);
   int empty_domains = count_empty_domains(c);
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
@@ -628,6 +641,30 @@ __global__ static void cascade(
   }
 }
 
+__device__ __forceinline__ int
+warp_aggregated_reserve(int *counter, bool predicate, int lane) {
+  const unsigned FULL_MASK = 0xffffffffu;
+
+  unsigned mask = __ballot_sync(FULL_MASK, predicate);
+
+  if (mask == 0) return -1;
+
+  int leader = __ffs(mask) - 1;
+
+  int count = __popc(mask);
+
+  int base = 0;
+
+  if (lane == leader) base = atomicAdd(counter, count);
+
+  base = __shfl_sync(FULL_MASK, base, leader);
+
+  unsigned lower_mask = (1u << lane) - 1u;
+  int rank = __popc(mask & lower_mask);
+
+  return base + rank;
+}
+
 __device__ void cascade_forward(
     int i,
     int Q,
@@ -649,48 +686,79 @@ __device__ void cascade_forward(
   frontier[0] = frontiers;
   frontier[1] = frontiers + Q;
   uint8_t current_frontiers = 0;
-  int tid_local = threadIdx.x;
 
-  for (int q = tid_local; q < Q; q += blockDim.x) {
-    if (seed_fwd[q]) {
-      int pos = atomicAdd((int *)current_count, 1);
+  int tid_local = threadIdx.x;
+  int lane = threadIdx.x % 32;
+  int warp = threadIdx.x / 32;
+  int num_warps = blockDim.x / 32;
+
+  __syncthreads();
+
+  for (int qbase = 0; qbase < Q; qbase += blockDim.x) {
+    int q = qbase + tid_local;
+
+    bool predicate = (q < Q && seed_fwd[q] != 0);
+
+    int pos = warp_aggregated_reserve((int *)current_count, predicate, lane);
+
+    if (predicate) {
       frontier[current_frontiers][pos] = (uint32_t)q;
     }
   }
+
   __syncthreads();
 
   while (*current_count > 0 && layer < n) {
-    int lane = threadIdx.x % 32;
-    int warp = threadIdx.x / 32;
-    int num_warps = blockDim.x / 32;
     for (int p = warp; p < *current_count; p += num_warps) {
       uint32_t q = frontier[current_frontiers][p];
 
-      for (int j = lane; j < m; j += 32) {
-        int q_dst = delta[(size_t)q * m + j];
+      for (int jbase = 0; jbase < m; jbase += 32) {
+        int j = jbase + lane;
+        bool inserted = false;
+        bool removed = false;
+        uint32_t q_to_insert = 0;
+        if (j < m) {
+          int q_dst = delta[(size_t)q * m + j];
 
-        if (q_dst < 0 || q_dst >= Q) continue;
+          if (q_dst < 0 || q_dst >= Q) continue;
 
-        size_t supp_idx = ((size_t)layer * m + j) * Q + q;
+          size_t supp_idx = ((size_t)layer * m + j) * Q + q;
 
-        if (supp[supp_idx]) {
-          supp[supp_idx] = 0;
+          if (supp[supp_idx]) {
+            supp[supp_idx] = 0;
+            removed = true;
 
-          atomicSub(&outdeg[(size_t)layer * Q + q], 1);
-          int old_indeg = atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
-          int old_qcount = atomicSub(&qcount[(size_t)layer * m + j], 1);
+            unsigned removed_mask = __ballot_sync(0xffffffffu, removed);
 
-          if (old_indeg == 1 && layer + 1 < n) {
-            int pos = atomicAdd((int *)next_count, 1);
-            if (pos < Q) {
-              frontier[1 - current_frontiers][pos] = (uint32_t)q_dst;
+            int removed_count = __popc(removed_mask);
+
+            if (removed_count > 0) {
+              int leader = __ffs(removed_mask) - 1;
+
+              if (lane == leader) {
+                atomicSub(&outdeg[(size_t)layer * Q + q], removed_count);
+              }
+            }
+
+            int old_indeg =
+                atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
+            int old_qcount = atomicSub(&qcount[(size_t)layer * m + j], 1);
+
+            if (old_indeg == 1 && layer + 1 < n) {
+              inserted = true;
+              q_to_insert = (uint32_t)q_dst;
+            }
+
+            if (old_qcount == 1) {
+              domains[(size_t)layer * m + j] = 0;
+              atomicSub(&domains_size[layer], 1);
             }
           }
+        }
+        int pos = warp_aggregated_reserve((int *)next_count, inserted, lane);
 
-          if (old_qcount == 1) {
-            domains[(size_t)layer * m + j] = 0;
-            atomicSub(&domains_size[layer], 1);
-          }
+        if (inserted) {
+          frontier[1 - current_frontiers][pos] = q_to_insert;
         }
       }
     }
@@ -727,21 +795,25 @@ __device__ void cascade_backward(
   frontier[0] = frontiers;
   frontier[1] = frontiers + Q;
   uint8_t current_frontiers = 0;
+
   int tid_local = threadIdx.x;
-
-  // in futuro potremmo pensare di utilizzare una prefix sum per compattare
-  // l'array potenzilamente sparso seed_fwd seed_fwd
-  for (int q = tid_local; q < Q; q += blockDim.x) {
-    if (seed_bwd[q]) {
-      int pos = atomicAdd((int *)current_count, 1);
-      frontier[current_frontiers][pos] = (uint32_t)q;
-    }
-  }
-  __syncthreads();
-
   int lane = threadIdx.x % 32;
   int warp = threadIdx.x / 32;
   int num_warps = blockDim.x / 32;
+
+  __syncthreads();
+
+  for (int qbase = 0; qbase < Q; qbase += blockDim.x) {
+    int q = qbase + tid_local;
+
+    bool predicate = (q < Q && seed_bwd[q] != 0);
+
+    int pos = warp_aggregated_reserve((int *)current_count, predicate, lane);
+
+    if (predicate) {
+      frontier[current_frontiers][pos] = (uint32_t)q;
+    }
+  }
 
   __syncthreads();
 
