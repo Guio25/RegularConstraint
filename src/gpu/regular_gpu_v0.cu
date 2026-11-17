@@ -3,26 +3,10 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
-#include "regular_gpu_v0.h"
+#include "regular_common.h"
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
-
-static int count_empty_domains(Ctx *c) {
-  const int n = c->n;
-  size_t sz_domsize = (size_t)n * sizeof(*c->d_domsize);
-
-  CUDA_CHECK(cudaMemcpy(
-      c->h_domsize, c->d_domsize, sz_domsize, cudaMemcpyDeviceToHost));
-
-  int empty_domains = 0;
-
-  for (int i = 0; i < n; ++i) {
-    if (c->h_domsize[i] == 0) ++empty_domains;
-  }
-
-  return empty_domains;
-}
 
 __global__ static void cascade(
     int i,
@@ -40,6 +24,30 @@ __global__ static void cascade(
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
     int *__restrict__ qcount);
+
+// Policy per la versione V0
+struct CascadeV0Policy {
+  static void launch(int i, int Q, int m, int n, Ctx *c, int threads) {
+    size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
+    // Specifico di V0: 2 blocchi e il kernel "cascade" originale
+    cascade<<<2, threads, shared_bytes>>>(
+        i,
+        Q,
+        m,
+        n,
+        c->d_domains,
+        c->d_domsize,
+        c->d_seed_fwd,
+        c->d_seed_bwd,
+        c->d_delta,
+        c->d_predecessors.pred_offset,
+        c->d_predecessors.pred_entries,
+        c->d_supp,
+        c->d_outdeg,
+        c->d_indeg,
+        c->d_qcount);
+  }
+};
 
 __device__ void cascade_forward(
     int i,
@@ -75,19 +83,6 @@ __device__ void cascade_backward(
     volatile int *__restrict__ current_count,
     volatile int *__restrict__ next_count);
 
-__global__ static void remove_ij(
-    int i,
-    int n,
-    int Q,
-    uint8_t *domain_ij,
-    int *domsize_i,
-    uint8_t *supp_ij,
-    int *outdeg_i,
-    int *indeg_ip1,
-    uint8_t *seed_fwd,
-    uint8_t *seed_bwd,
-    const int *deltaT_j,
-    int *qcount_ij);
 __global__ static void forward_layer(
     int i,
     int Q,
@@ -443,72 +438,7 @@ RegStatus gpu_v0_filter(void *p, Domains *dom) {
 }
 
 static RegStatus gpu_v0_remove_value(void *p, Domains *dom, int i, int j) {
-  Ctx *c = (Ctx *)p;
-  const Dfa *M = c->dfa;
-  if (dom->n != c->n || dom->m != c->dfa->nsyms)
-    DIE("gpu_v0_filter: dimensioni dominio/automa incoerenti");
-  const int n = c->n, m = M->nsyms, Q = M->nstates;
-  if (i < 0 || i >= n || j < 0 || j >= m)
-    DIE("gpu_v0_remove_value: indici fuori dai limiti");
-
-  // set zero to both seed_fwd and seed_bwd
-  gpu_timer_begin();
-  CUDA_CHECK(cudaMemset(c->d_seed_fwd, 0x00, c->call_bytes));
-  size_t ij = (size_t)i * m + j;
-
-  uint8_t *d_domain_ij = c->d_domains + ij;
-  uint8_t *d_supp_ij = c->d_supp + ij * Q;
-
-  int *d_outdeg_i = c->d_outdeg + (size_t)i * Q;
-  int *d_indeg_ip1 = c->d_indeg + (size_t)(i + 1) * Q;
-
-  const int *d_deltaT_j = c->d_deltaT + (size_t)j * Q;
-
-  int *d_domsize_i = c->d_domsize + i;
-  int *d_qcount_ij = c->d_qcount + ij;
-
-  const int threads = 256;
-  remove_ij<<<1, threads>>>(
-      i,
-      n,
-      Q,
-      d_domain_ij,
-      d_domsize_i,
-      d_supp_ij,
-      d_outdeg_i,
-      d_indeg_ip1,
-      c->d_seed_fwd,
-      c->d_seed_bwd,
-      d_deltaT_j,
-      d_qcount_ij);
-
-  CUDA_CHECK(cudaGetLastError());
-
-  size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
-  cascade<<<2, threads, shared_bytes>>>(
-      i,
-      Q,
-      m,
-      n,
-      c->d_domains,
-      c->d_domsize,
-      c->d_seed_fwd,
-      c->d_seed_bwd,
-      c->d_delta,
-      c->d_predecessors.pred_offset,
-      c->d_predecessors.pred_entries,
-      c->d_supp,
-      c->d_outdeg,
-      c->d_indeg,
-      c->d_qcount);
-
-  CUDA_CHECK(cudaGetLastError());
-  CUDA_CHECK(
-      cudaMemcpy(dom->d, c->d_domains, (size_t)n * m, cudaMemcpyDeviceToHost));
-
-  gpu_timer_accumulate(0);
-  int empty_domains = count_empty_domains(c);
-  return empty_domains > 0 ? REG_FAIL : REG_OK;
+  return gpu_remove_value_generic<CascadeV0Policy>(p, dom, i, j);
 }
 
 __global__ static void cascade(
@@ -633,38 +563,38 @@ __device__ void cascade_forward(
         if (j < m) {
           int q_dst = delta[(size_t)q * m + j];
 
-          if (q_dst < 0 || q_dst >= Q) continue;
+          if (q_dst > 0 || q_dst < Q) {
+            size_t supp_idx = ((size_t)layer * m + j) * Q + q;
 
-          size_t supp_idx = ((size_t)layer * m + j) * Q + q;
+            if (supp[supp_idx]) {
+              supp[supp_idx] = 0;
+              removed = true;
 
-          if (supp[supp_idx]) {
-            supp[supp_idx] = 0;
-            removed = true;
+              unsigned removed_mask = __ballot_sync(0xffffffffu, removed);
 
-            unsigned removed_mask = __ballot_sync(0xffffffffu, removed);
+              int removed_count = __popc(removed_mask);
 
-            int removed_count = __popc(removed_mask);
+              if (removed_count > 0) {
+                int leader = __ffs(removed_mask) - 1;
 
-            if (removed_count > 0) {
-              int leader = __ffs(removed_mask) - 1;
-
-              if (lane == leader) {
-                atomicSub(&outdeg[(size_t)layer * Q + q], removed_count);
+                if (lane == leader) {
+                  atomicSub(&outdeg[(size_t)layer * Q + q], removed_count);
+                }
               }
-            }
 
-            int old_indeg =
-                atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
-            int old_qcount = atomicSub(&qcount[(size_t)layer * m + j], 1);
+              int old_indeg =
+                  atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
+              int old_qcount = atomicSub(&qcount[(size_t)layer * m + j], 1);
 
-            if (old_indeg == 1 && layer + 1 < n) {
-              inserted = true;
-              q_to_insert = (uint32_t)q_dst;
-            }
+              if (old_indeg == 1 && layer + 1 < n) {
+                inserted = true;
+                q_to_insert = (uint32_t)q_dst;
+              }
 
-            if (old_qcount == 1) {
-              domains[(size_t)layer * m + j] = 0;
-              atomicSub(&domains_size[layer], 1);
+              if (old_qcount == 1) {
+                domains[(size_t)layer * m + j] = 0;
+                atomicSub(&domains_size[layer], 1);
+              }
             }
           }
         }
