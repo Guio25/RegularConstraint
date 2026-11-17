@@ -1,4 +1,4 @@
-/* bench.c - benchmark semplice: confronta tutte le implementazioni su istanze
+/* bench.c: confronta tutte le implementazioni su istanze
  * casuali come nel paper.
  *
  * Per ogni istanza soddisfacibile:

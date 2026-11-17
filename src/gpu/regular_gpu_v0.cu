@@ -3,7 +3,6 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
-#include "timing.h"
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
