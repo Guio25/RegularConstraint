@@ -1,7 +1,7 @@
 
 #ifndef REGULAR_GPU_V0_H
 #define REGULAR_GPU_V0_H
-#ifdef __CUDACC__
+#include "cuda_utils.cuh"
 #include "regular.h"
 
 typedef uint2 pred_entry_t;
@@ -121,5 +121,4 @@ static RegStatus gpu_remove_value_generic(void *p, Domains *dom, int i, int j) {
   return empty_domains > 0 ? REG_FAIL : REG_OK;
 }
 
-#endif
 #endif

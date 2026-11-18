@@ -2,13 +2,13 @@
  * Per aggiungerne una (es. GPU): dichiarare l'extern e inserirla nell'array. */
 #include "regular.h"
 
-extern const RegularImpl regular_incremental;
+extern const RegularImpl regular_serial;
 #ifdef USE_CUDA
 extern const RegularImpl regular_gpu_v0;
 #endif
 
 const RegularImpl *const REGULAR_IMPLS[] = {
-    &regular_incremental,
+    &regular_serial,
 #ifdef USE_CUDA
     &regular_gpu_v0,
 #endif

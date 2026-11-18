@@ -1,6 +1,6 @@
 #include "cuda_utils.cuh"
 #include "regular.h"
-#include "regular_common.h"
+#include "regular_common.cuh"
 
 __global__ static void cascade_v1(
     int i,

@@ -3,7 +3,7 @@
 #include "common.h"
 #include "cuda_utils.cuh"
 #include "regular.h"
-#include "regular_common.h"
+#include "regular_common.cuh"
 #define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
@@ -359,11 +359,6 @@ RegStatus gpu_v0_filter(void *p, Domains *dom) {
   d_reach = (uint8_t *)(base + off_reach);
 
   CUDA_CHECK(cudaMemset(d_reach + M->q0, 1, sizeof(uint8_t)));
-  CUDA_CHECK(cudaMemcpy(
-      d_can_reach_final + ((size_t)n * Q),
-      c->d_is_final,
-      (size_t)Q,
-      cudaMemcpyDeviceToDevice));
 
   cudaStream_t stream_forward;
   cudaStream_t stream_backward;
@@ -372,6 +367,13 @@ RegStatus gpu_v0_filter(void *p, Domains *dom) {
   CUDA_CHECK(cudaStreamCreate(&stream_forward));
   CUDA_CHECK(cudaStreamCreate(&stream_backward));
   CUDA_CHECK(cudaStreamCreate(&stream_build));
+
+  CUDA_CHECK(cudaMemcpyAsync(
+      d_can_reach_final + ((size_t)n * Q),
+      c->d_is_final,
+      (size_t)Q,
+      cudaMemcpyDeviceToDevice,
+      stream_backward));
 
   dim3 block(BX, BY, 1);
   dim3 grid_2d((Q + BX - 1) / BX, (m + BY - 1) / BY, 1);

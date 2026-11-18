@@ -21,16 +21,15 @@ static void cpu_timer_add(double start) { t_elapsed += now_sec() - start; }
 
 static double cpu_timer_end(void) { return t_elapsed; }
 
-typedef struct Arc Arc;
 typedef size_t ArcId;
 
-struct Arc {
+typedef struct {
   int vj;
   int q_src;
   ArcId out_prev, out_next;
   ArcId in_prev, in_next;
   ArcId qij_prev, qij_next;
-};
+} Arc;
 
 typedef struct {
   ArcId head;
@@ -42,6 +41,7 @@ typedef struct {
   int n;
   int *domsize;         /* numero di valori presenti in dom[i] */
   size_t empty_domains; /* numero di domini vuoti */
+
   Arc *arcs;
   size_t narcs;
   size_t cap_arcs;
@@ -432,8 +432,8 @@ static void decrement_outdeg(void *p, Domains *dom, int i, int qk) {
   }
 }
 
-const RegularImpl regular_incremental = {
-    "cpu_incremental",
+const RegularImpl regular_serial = {
+    "regular_cpu",
     inc_create,
     inc_filter,
     inc_remove_value,
