@@ -564,24 +564,12 @@ __device__ void cascade_forward(
         if (j < m) {
           int q_dst = delta[(size_t)q * m + j];
 
-          if (q_dst > 0 || q_dst < Q) {
+          if (q_dst > 0 && q_dst < Q) {
             size_t supp_idx = ((size_t)layer * m + j) * Q + q;
 
             if (supp[supp_idx]) {
               supp[supp_idx] = 0;
               removed = true;
-
-              unsigned removed_mask = __ballot_sync(0xffffffffu, removed);
-
-              int removed_count = __popc(removed_mask);
-
-              if (removed_count > 0) {
-                int leader = __ffs(removed_mask) - 1;
-
-                if (lane == leader) {
-                  atomicSub(&outdeg[(size_t)layer * Q + q], removed_count);
-                }
-              }
 
               int old_indeg =
                   atomicSub(&indeg[(size_t)(layer + 1) * Q + q_dst], 1);
@@ -597,6 +585,17 @@ __device__ void cascade_forward(
                 atomicSub(&domains_size[layer], 1);
               }
             }
+          }
+        }
+        unsigned removed_mask = __ballot_sync(0xffffffffu, removed);
+
+        int removed_count = __popc(removed_mask);
+
+        if (removed_count > 0) {
+          int leader = __ffs(removed_mask) - 1;
+
+          if (lane == leader) {
+            atomicSub(&outdeg[(size_t)layer * Q + q], removed_count);
           }
         }
         int pos = warp_aggregated_reserve((int *)next_count, inserted, lane);
