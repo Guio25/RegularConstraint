@@ -4,7 +4,6 @@
 #include "cuda_utils.cuh"
 #include "regular.h"
 #include "regular_common.cuh"
-#define ALIGNMENT ((size_t)256)
 #define BX 32
 #define BY 4
 
@@ -244,18 +243,18 @@ void *gpu_v0_create(const Dfa *dfa, int n) {
   checked_mul_size(pred_off[Q], sizeof(pred_entry_t), &sz_entries);
 
   /* Costruzione del layout */
-  reserve_region(&offset, sz_supp, ALIGNMENT, &off_supp);
-  reserve_region(&offset, sz_qcount, ALIGNMENT, &off_qcount);
-  reserve_region(&offset, sz_outdeg, ALIGNMENT, &off_outdeg);
-  reserve_region(&offset, sz_indeg, ALIGNMENT, &off_indeg);
-  reserve_region(&offset, sz_domsize, ALIGNMENT, &off_domsize);
-  reserve_region(&offset, sz_offset, ALIGNMENT, &off_offset);
-  reserve_region(&offset, sz_entries, ALIGNMENT, &off_entries);
-  reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_deltaT);
-  reserve_region(&offset, sz_deltaT, ALIGNMENT, &off_delta);
-  reserve_region(&offset, sz_is_final, ALIGNMENT, &off_is_final);
-  reserve_region(&offset, sz_domains, ALIGNMENT, &off_domains);
-  reserve_region(&offset, call_bytes, ALIGNMENT, &off_call);
+  reserve_region(&offset, sz_supp, GPU_ALIGNMENT, &off_supp);
+  reserve_region(&offset, sz_qcount, GPU_ALIGNMENT, &off_qcount);
+  reserve_region(&offset, sz_outdeg, GPU_ALIGNMENT, &off_outdeg);
+  reserve_region(&offset, sz_indeg, GPU_ALIGNMENT, &off_indeg);
+  reserve_region(&offset, sz_domsize, GPU_ALIGNMENT, &off_domsize);
+  reserve_region(&offset, sz_offset, GPU_ALIGNMENT, &off_offset);
+  reserve_region(&offset, sz_entries, GPU_ALIGNMENT, &off_entries);
+  reserve_region(&offset, sz_deltaT, GPU_ALIGNMENT, &off_deltaT);
+  reserve_region(&offset, sz_deltaT, GPU_ALIGNMENT, &off_delta);
+  reserve_region(&offset, sz_is_final, GPU_ALIGNMENT, &off_is_final);
+  reserve_region(&offset, sz_domains, GPU_ALIGNMENT, &off_domains);
+  reserve_region(&offset, call_bytes, GPU_ALIGNMENT, &off_call);
 
   CUDA_CHECK(cudaMalloc(&c->d_memory, offset));
   CUDA_CHECK(cudaMemset(c->d_memory, 0x00, offset));
@@ -347,8 +346,8 @@ RegStatus gpu_v0_filter(void *p, Domains *dom) {
   size_t sz_layers;
   checked_mul_size((size_t)n + 1, (size_t)Q, &sz_layers);
 
-  reserve_region(&offset, sz_layers, ALIGNMENT, &off_can_reach_final);
-  reserve_region(&offset, sz_layers, ALIGNMENT, &off_reach);
+  reserve_region(&offset, sz_layers, GPU_ALIGNMENT, &off_can_reach_final);
+  reserve_region(&offset, sz_layers, GPU_ALIGNMENT, &off_reach);
 
   gpu_timer_begin();
   CUDA_CHECK(cudaMalloc(&d_block_memory, offset));
@@ -533,9 +532,9 @@ __device__ void cascade_forward(
   uint8_t current_frontiers = 0;
 
   int tid_local = threadIdx.x;
-  int lane = threadIdx.x % 32;
-  int warp = threadIdx.x / 32;
-  int num_warps = blockDim.x / 32;
+  int lane = threadIdx.x & 31;      // threadIdx.x % 32
+  int warp = threadIdx.x >> 5;      // threadIdx.x / 32
+  int num_warps = blockDim.x >> 5;  // blockDim.x / 32
 
   __syncthreads();
 
@@ -642,9 +641,9 @@ __device__ void cascade_backward(
   uint8_t current_frontiers = 0;
 
   int tid_local = threadIdx.x;
-  int lane = threadIdx.x % 32;
-  int warp = threadIdx.x / 32;
-  int num_warps = blockDim.x / 32;
+  int lane = threadIdx.x & 31;      // threadIdx.x % 32
+  int warp = threadIdx.x >> 5;      // threadIdx.x / 32
+  int num_warps = blockDim.x >> 5;  // blockDim.x / 32
 
   __syncthreads();
 

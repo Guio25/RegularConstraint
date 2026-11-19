@@ -94,12 +94,10 @@ __global__ static void cascade_v1(
     current_count = 0;
     next_count = 0;
   }
-  int B = gridDim.x / 2;
-  int direction = blockIdx.x / B;
 
   __syncthreads();
 
-  if (direction == 0) {
+  if (blockIdx.y == 0) {
     cascade_backward_v1(
         i,
         Q,
@@ -116,7 +114,8 @@ __global__ static void cascade_v1(
         frontiers,
         &current_count,
         &next_count);
-  } else {
+  }
+  if (blockIdx.y == 1) {
     cascade_forward_v1(
         i,
         Q,
@@ -159,18 +158,14 @@ __device__ void cascade_forward_v1(
   uint8_t current_frontiers = 0;
 
   int tid_local = threadIdx.x;
-  int lane = threadIdx.x % 32;
-  int warp = threadIdx.x / 32;
-  int num_warps = blockDim.x / 32;
-  int B = gridDim.x / 2;
-  int local_block = blockIdx.x % B;
-
-  int q_begin = (int)((size_t)Q * local_block / B);
-  int q_end = (int)((size_t)Q * (local_block + 1) / B);
+  int lane = threadIdx.x & 31;      // threadIdx.x % 32
+  int warp = threadIdx.x >> 5;      // threadIdx.x / 32
+  int num_warps = blockDim.x >> 5;  // blockDim.x / 32
 
   __syncthreads();
 
-  for (int qbase = q_begin; qbase < q_end; qbase += blockDim.x) {
+  for (int qbase = blockIdx.x * blockDim.x; qbase < Q;
+       qbase += gridDim.x * blockDim.x) {
     int q = qbase + tid_local;
 
     bool predicate = (q < Q && seed_fwd[q] != 0);
@@ -273,18 +268,14 @@ __device__ void cascade_backward_v1(
   uint8_t current_frontiers = 0;
 
   int tid_local = threadIdx.x;
-  int lane = threadIdx.x % 32;
-  int warp = threadIdx.x / 32;
-  int num_warps = blockDim.x / 32;
-  int B = gridDim.x / 2;
-  int local_block = blockIdx.x % B;
-
-  int q_begin = (int)((size_t)Q * local_block / B);
-  int q_end = (int)((size_t)Q * (local_block + 1) / B);
+  int lane = threadIdx.x & 31;      // threadIdx.x % 32
+  int warp = threadIdx.x >> 5;      // threadIdx.x / 32
+  int num_warps = blockDim.x >> 5;  // blockDim.x / 32
 
   __syncthreads();
 
-  for (int qbase = q_begin; qbase < q_end; qbase += blockDim.x) {
+  for (int qbase = blockIdx.x * blockDim.x; qbase < Q;
+       qbase += gridDim.x * blockDim.x) {
     int q = qbase + tid_local;
 
     bool predicate = (q < Q && seed_bwd[q] != 0);

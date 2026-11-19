@@ -3,29 +3,22 @@
 
 #include <stdint.h>
 
-#define FREESTACK_EMPTY 0
-
 typedef struct {
-  uint32_t len;  // Numero di slot disponibili
+  uint32_t len;  // Numero di slot liberi disponibili
   uint32_t cap;  // Capacità massima
   int lock;      // Spinlock
 } FreeStack;
 
-// Struttura host per gestire le allocazioni GPU.
-
 typedef struct {
-  FreeStack *d_stacks;   // Due descrittori device
-  uint32_t *d_free_ids;  // Unico array contiguo
-  uint32_t cap;          // Capacità per direzione
+  FreeStack *d_stacks;        // Due descrittori device
+  uint32_t *d_free_page_ids;  // Unico array contiguo di pagine libere sia per
+                              // backward che per forward
+  uint32_t cap;               // Capacità per direzione
 } FreeStackStorage;
-
-// Funzioni host.
 
 void freestack_create(FreeStackStorage *storage, uint32_t capacity, int B);
 
 void freestack_destroy(FreeStackStorage *storage);
-
-// Funzioni device.
 
 __device__ __forceinline__ void freestack_lock(FreeStack *s) {
   while (atomicCAS(&s->lock, 0, 1) != 0) {

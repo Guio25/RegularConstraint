@@ -4,6 +4,8 @@
 
 #include <stdio.h>
 
+#define GPU_ALIGNMENT ((size_t)256)
+
 static inline void cuda_check(cudaError_t err, const char *file, int line) {
   if (err != cudaSuccess) {
     fprintf(

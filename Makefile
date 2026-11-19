@@ -54,7 +54,7 @@ endif
 
 # Sorgenti CPU
 LIB_SRC = src/common.c src/rng.c src/dfa.c src/domains.c src/brute.c \
-           src/regular_incremental.c \
+           src/regular_serial.c \
           src/regular_impls.c src/stateset.c
 
 LIB_OBJ = $(LIB_SRC:src/%.c=$(BUILD_DIR)/%.o)
