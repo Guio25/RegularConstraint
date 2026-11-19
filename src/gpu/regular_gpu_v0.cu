@@ -531,7 +531,7 @@ __device__ void cascade_forward(
   frontier[1] = frontiers + Q;
   uint8_t current_frontier = 0;
 
-  int tid_local = threadIdx.x;
+  int tid = threadIdx.x;
   int lane = threadIdx.x & 31;      // threadIdx.x % 32
   int warp = threadIdx.x >> 5;      // threadIdx.x / 32
   int num_warps = blockDim.x >> 5;  // blockDim.x / 32
@@ -539,7 +539,7 @@ __device__ void cascade_forward(
   __syncthreads();
 
   for (int qbase = 0; qbase < Q; qbase += blockDim.x) {
-    int q = qbase + tid_local;
+    int q = qbase + tid;
 
     bool predicate = (q < Q && seed_fwd[q] != 0);
 
@@ -564,7 +564,7 @@ __device__ void cascade_forward(
         if (j < m) {
           int q_dst = delta[(size_t)q * m + j];
 
-          if (q_dst > 0 && q_dst < Q) {
+          if (q_dst >= 0 && q_dst < Q) {
             size_t supp_idx = ((size_t)layer * m + j) * Q + q;
 
             if (supp[supp_idx]) {
@@ -609,7 +609,7 @@ __device__ void cascade_forward(
     ++layer;
     current_frontier = 1 - current_frontier;
 
-    if (tid_local == 0) {
+    if (tid == 0) {
       *current_count = *next_count;
       *next_count = 0;
     }
@@ -639,7 +639,7 @@ __device__ void cascade_backward(
   frontier[1] = frontiers + Q;
   uint8_t current_frontier = 0;
 
-  int tid_local = threadIdx.x;
+  int tid = threadIdx.x;
   int lane = threadIdx.x & 31;      // threadIdx.x % 32
   int warp = threadIdx.x >> 5;      // threadIdx.x / 32
   int num_warps = blockDim.x >> 5;  // blockDim.x / 32
@@ -647,7 +647,7 @@ __device__ void cascade_backward(
   __syncthreads();
 
   for (int qbase = 0; qbase < Q; qbase += blockDim.x) {
-    int q = qbase + tid_local;
+    int q = qbase + tid;
 
     bool predicate = (q < Q && seed_bwd[q] != 0);
 
@@ -702,7 +702,7 @@ __device__ void cascade_backward(
     --layer;
     current_frontier = 1 - current_frontier;
 
-    if (tid_local == 0) {
+    if (tid == 0) {
       *current_count = *next_count;
       *next_count = 0;
     }
