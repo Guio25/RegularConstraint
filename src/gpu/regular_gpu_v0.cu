@@ -529,7 +529,7 @@ __device__ void cascade_forward(
   uint32_t *frontier[2];
   frontier[0] = frontiers;
   frontier[1] = frontiers + Q;
-  uint8_t current_frontiers = 0;
+  uint8_t current_frontier = 0;
 
   int tid_local = threadIdx.x;
   int lane = threadIdx.x & 31;      // threadIdx.x % 32
@@ -546,7 +546,7 @@ __device__ void cascade_forward(
     int pos = warp_aggregated_reserve((int *)current_count, predicate, lane);
 
     if (predicate) {
-      frontier[current_frontiers][pos] = (uint32_t)q;
+      frontier[current_frontier][pos] = (uint32_t)q;
     }
   }
 
@@ -554,7 +554,7 @@ __device__ void cascade_forward(
 
   while (*current_count > 0 && layer < n) {
     for (int p = warp; p < *current_count; p += num_warps) {
-      uint32_t q = frontier[current_frontiers][p];
+      uint32_t q = frontier[current_frontier][p];
 
       for (int jbase = 0; jbase < m; jbase += 32) {
         int j = jbase + lane;
@@ -602,13 +602,13 @@ __device__ void cascade_forward(
         int pos = warp_aggregated_reserve((int *)next_count, inserted, lane);
 
         if (inserted) {
-          frontier[1 - current_frontiers][pos] = q_to_insert;
+          frontier[1 - current_frontier][pos] = q_to_insert;
         }
       }
     }
     __syncthreads();
     ++layer;
-    current_frontiers = 1 - current_frontiers;
+    current_frontier = 1 - current_frontier;
 
     if (tid_local == 0) {
       *current_count = *next_count;
@@ -638,7 +638,7 @@ __device__ void cascade_backward(
   uint32_t *frontier[2];
   frontier[0] = frontiers;
   frontier[1] = frontiers + Q;
-  uint8_t current_frontiers = 0;
+  uint8_t current_frontier = 0;
 
   int tid_local = threadIdx.x;
   int lane = threadIdx.x & 31;      // threadIdx.x % 32
@@ -655,7 +655,7 @@ __device__ void cascade_backward(
     int pos = warp_aggregated_reserve((int *)current_count, predicate, lane);
 
     if (predicate) {
-      frontier[current_frontiers][pos] = (uint32_t)q;
+      frontier[current_frontier][pos] = (uint32_t)q;
     }
   }
 
@@ -663,7 +663,7 @@ __device__ void cascade_backward(
 
   while (*current_count > 0 && layer > 0) {
     for (int p = warp; p < *current_count; p += num_warps) {
-      uint32_t q = frontier[current_frontiers][p];
+      uint32_t q = frontier[current_frontier][p];
       size_t begin = __ldg(&pred_offset[q]);
       size_t end = __ldg(&pred_offset[q + 1]);
 
@@ -685,7 +685,7 @@ __device__ void cascade_backward(
             int pos = atomicAdd((int *)next_count, 1);
 
             if (pos < Q) {
-              frontier[1 - current_frontiers][pos] = k;
+              frontier[1 - current_frontier][pos] = k;
             }
           }
           int old_qcount = atomicSub(&qcount[(size_t)(layer - 1) * m + j], 1);
@@ -701,7 +701,7 @@ __device__ void cascade_backward(
     __syncthreads();
 
     --layer;
-    current_frontiers = 1 - current_frontiers;
+    current_frontier = 1 - current_frontier;
 
     if (tid_local == 0) {
       *current_count = *next_count;

@@ -58,9 +58,9 @@ static double gpu_timer_end(void) { return gpu_elapsed; }
 
 __device__ __forceinline__ static int
 warp_aggregated_reserve(int *counter, bool predicate, int lane) {
-  const unsigned FULL_MASK = 0xffffffffu;
+  const unsigned int FULL_MASK = 0xffffffffu;
 
-  unsigned mask = __ballot_sync(FULL_MASK, predicate);
+  unsigned int mask = __ballot_sync(FULL_MASK, predicate);
 
   if (mask == 0) return -1;
 

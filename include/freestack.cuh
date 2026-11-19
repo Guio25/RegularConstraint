@@ -1,7 +1,8 @@
 #ifndef FREESTACK_CUH
 #define FREESTACK_CUH
-
 #include <stdint.h>
+
+#include "common.h"
 
 typedef struct {
   uint32_t len;  // Numero di slot liberi disponibili
@@ -32,38 +33,35 @@ __device__ __forceinline__ void freestack_unlock(FreeStack *s) {
   atomicExch(&s->lock, 0);
 }
 
-__device__ __forceinline__ int
-freestack_pop(FreeStack *s, uint32_t *states, uint32_t *idx) {
+__device__ __forceinline__ uint32_t
+freestack_pop(FreeStack *s, uint32_t *states) {
   freestack_lock(s);
 
-  int success = 0;
-
-  if (s->len > 0) {
-    s->len--;
-    *idx = states[s->len];
-    success = 1;
+  if (s->len <= 0) {
+    DIE("free list node length less than zero");
   }
+  s->len--;
+  uint32_t idx = states[s->len];
 
   freestack_unlock(s);
 
-  return success;
+  return idx;
 }
 
-__device__ __forceinline__ int
+__device__ __forceinline__ void
 freestack_push(FreeStack *s, uint32_t *states, uint32_t idx) {
   freestack_lock(s);
 
-  int success = 0;
-
-  if (idx < s->cap && s->len < s->cap) {
-    states[s->len] = idx;
-    s->len++;
-    success = 1;
+  if (idx >= s->cap) {
+    DIE("idx out of bound from free node list");
   }
+  if (s->len >= s->cap) {
+    DIE("free node lits length greater than capacity allocated");
+  }
+  states[s->len] = idx;
+  s->len++;
 
   freestack_unlock(s);
-
-  return success;
 }
 
 #endif
