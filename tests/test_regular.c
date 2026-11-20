@@ -5,20 +5,32 @@
 
 #include "regular.h"
 
-#if TEST_DEBUG
 static int failures = 0, checks = 0;
-#define CHECK(cond, ...)   \
-  do {                     \
-    checks++;              \
-    if (!(cond)) {         \
-      failures++;          \
-      printf("  FAIL: ");  \
-      printf(__VA_ARGS__); \
-      printf("\n");        \
-    }                      \
+
+#if defined(TEST_DEBUG) && TEST_DEBUG
+#define CHECK(cond, ...)              \
+  do {                                \
+    checks++;                         \
+    if (!(cond)) {                    \
+      failures++;                     \
+      printf("  FAIL: " __VA_ARGS__); \
+      printf("\n");                   \
+    }                                 \
+  } while (0)
+#define DBG_PRINTF(...)  \
+  do {                   \
+    printf(__VA_ARGS__); \
+    fflush(stdout);      \
   } while (0)
 #else
-#define CHECK(cond, ...) ((void)0)
+#define CHECK(cond, ...) \
+  do {                   \
+    checks++;            \
+    if (!(cond)) {       \
+      failures++;        \
+    }                    \
+  } while (0)
+#define DBG_PRINTF(...) ((void)0)
 #endif
 
 static void test_paper_example(void) {
@@ -47,22 +59,26 @@ static void test_impl_random(const RegularImpl *impl, int trials) {
         n = 1 + rng_int(&rng, 6);
     Dfa *M = dfa_random(Q, m, 0.3, 0.5, &rng);
     Domains *D = domains_create(n, m);
-    printf("[trial %d]: n=%d m=%d\n", t, n, m);
-    fflush(stdout);
+    DBG_PRINTF("[trial %d]: n=%d m=%d\n", t, n, m);
     domains_randomize(D, &rng, 0.75);
 
     void *ctx = impl->create(M, n);
     Domains *got = domains_clone(D), *want = domains_clone(D);
-    printf("[trial %d] prima di filter\n", t);
-    fflush(stdout);
+    DBG_PRINTF("[trial %d] prima di filter\n", t);
     RegStatus sg = impl->filter(ctx, got), sw = brute_filter(M, want);
-    printf(
-        "[trial %d] dopo filter: vincolo soddisfacibile? GPU=%d CPU=%d\n",
+    DBG_PRINTF(
+        "[trial %d] dopo filter: vincolo soddisfacibile? %s=%d oracolo=%d\n",
         t,
+        impl->name,
         sg,
         sw);
-    fflush(stdout);
-    CHECK(sg == sw, "trial %d: stato diverso (impl=%d, oracolo=%d)", t, sg, sw);
+    CHECK(
+        sg == sw,
+        "trial %d: stato diverso (%s=%d, oracolo=%d)",
+        t,
+        impl->name,
+        sg,
+        sw);
     if (sg == REG_OK && sw == REG_OK) {
       CHECK(
           domains_equal(got, want), "trial %d: domini diversi dopo filter", t);
@@ -71,8 +87,7 @@ static void test_impl_random(const RegularImpl *impl, int trials) {
       for (int step = 0; step < 4 && sw == REG_OK; step++) {
         int i = rng_int(&rng, n), j = rng_int(&rng, m);
         if (!DOM(got, i, j)) continue;
-        printf("[trial %d step %d] remove(%d,%d)\n", t, step, i, j);
-        fflush(stdout);
+        DBG_PRINTF("[trial %d step %d] remove(%d,%d)\n", t, step, i, j);
         sg = impl->remove_value(ctx, got, i, j);
         DOM(want, i, j) = 0;
         sw = brute_filter(M, want);
@@ -95,6 +110,7 @@ static void test_impl_random(const RegularImpl *impl, int trials) {
 
 int main(void) {
   test_paper_example();
+  int total_failures = 0;
   for (int k = 0; REGULAR_IMPLS[k]; k++) {
     const RegularImpl *impl = REGULAR_IMPLS[k];
     Dfa *tmp = dfa_paper_example1();
@@ -109,6 +125,7 @@ int main(void) {
     failures = 0;
     test_impl_random(impl, 3000);
     printf("\n%s: %d controlli, %d falliti\n", impl->name, checks, failures);
+    total_failures += failures;
   }
-  return failures ? 1 : 0;
+  return total_failures ? 1 : 0;
 }

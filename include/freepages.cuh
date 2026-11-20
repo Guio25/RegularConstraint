@@ -1,5 +1,6 @@
 #ifndef FreePages_CUH
 #define FreePages_CUH
+#include <assert.h>
 #include <stdint.h>
 
 #include "common.h"

@@ -8,20 +8,18 @@ ARG5 ?= 20
 ARG6 ?= 1
 
 TEST_DEBUG ?= 0
-ifeq ($(TEST_DEBUG),1)
-  CFLAGS += -DTEST_DEBUG=1
-endif
 
 CC   ?= gcc
 NVCC ?= nvcc
 
 CFLAGS ?= -O2 -g -std=c11 -Wall -Wextra -Wpedantic
 CFLAGS += -MMD -MP
+CFLAGS += -DTEST_DEBUG=$(TEST_DEBUG)
 
 NVCCFLAGS ?= -O2 -g
 NVCCFLAGS += -arch=sm_52
 
-CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iinclude
+CPPFLAGS += -D_POSIX_C_SOURCE=200809L -DTEST_DEBUG=$(TEST_DEBUG) -Iinclude
 
 LDFLAGS ?=
 LDLIBS  ?=
@@ -36,7 +34,7 @@ BIN_DIR   := bin/cuda
 
 CPPFLAGS += -DUSE_CUDA
 
-# Rileva automaticamente tutti i sorgenti GPU in src/gpu/ 
+# Rileva automaticamente tutti i sorgenti GPU in src/gpu/
 GPU_SRC := $(wildcard src/gpu/*.cu)
 GPU_OBJ := $(patsubst src/gpu/%.cu,$(BUILD_DIR)/%.o,$(GPU_SRC))
 
@@ -105,12 +103,16 @@ $(BUILD_DIR) $(BIN_DIR):
 	mkdir -p $@
 
 # Esecuzione test
-test: $(BIN_DIR)/test_regular
-	./$<
+test:
+	rm -f build/cpu/test_regular.o
+	$(MAKE) TEST_DEBUG=0 test-run
 
 test-debug:
-	$(MAKE) TEST_DEBUG=1 test
+	rm -f build/cpu/test_regular.o
+	$(MAKE) TEST_DEBUG=1 test-run
 
+test-run: $(BIN_DIR)/test_regular
+	./$<
 
 # Benchmark
 bench: $(BIN_DIR)/bench
@@ -122,10 +124,12 @@ gpu:
 
 # Test CUDA
 gpu-test:
-	$(MAKE) USE_CUDA=1 test
+	rm -f build/cuda/test_regular.o
+	$(MAKE) USE_CUDA=1 TEST_DEBUG=0 test-run
 
 gpu-test-debug:
-	$(MAKE) USE_CUDA=1 TEST_DEBUG=1 test
+	rm -f build/cuda/test_regular.o
+	$(MAKE) USE_CUDA=1 TEST_DEBUG=1 test-run
 
 # Benchmark CUDA
 gpu-bench:
@@ -140,4 +144,4 @@ clean:
 # Dipendenze automatiche
 -include $(wildcard build/cpu/*.d build/cuda/*.d)
 
-.PHONY: all test bench gpu gpu-test gpu-bench clean
+.PHONY: all test test-debug bench gpu gpu-test gpu-test-debug gpu-bench clean

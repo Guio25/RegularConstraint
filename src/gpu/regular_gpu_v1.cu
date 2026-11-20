@@ -140,8 +140,8 @@ struct CascadeV1Policy {
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
-    printf("Shared memory per block: %zu\n", prop.sharedMemPerBlock);
-    printf("Shared memory opt-in: %zu\n", prop.sharedMemPerBlockOptin);
+    // printf("Shared memory per block: %zu\n", prop.sharedMemPerBlock);
+    // printf("Shared memory opt-in: %zu\n", prop.sharedMemPerBlockOptin);
 
     uint32_t blocks_by_work = 1 + (Q - 1) / threads;
     uint32_t target_blocks = prop.multiProcessorCount * 2;
