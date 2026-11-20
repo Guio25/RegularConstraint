@@ -26,13 +26,8 @@ __global__ void free_pages_pool_init_kernel(
 }
 
 void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B) {
-  if (storage == NULL || capacity == 0) {
-    CUDA_CHECK(cudaErrorInvalidValue);
-  }
-
-  if (B <= 0) {
-    CUDA_CHECK(cudaErrorInvalidValue);
-  }
+  if (storage == NULL) CUDA_CHECK(cudaErrorInvalidValue);
+  if (B <= 0) CUDA_CHECK(cudaErrorInvalidValue);
 
   storage->d_block_memory = NULL;
   storage->d_managers = NULL;

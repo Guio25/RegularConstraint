@@ -140,20 +140,13 @@ struct CascadeV1Policy {
     CUDA_CHECK(cudaGetDevice(&device));
     CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
-    if (threads > prop.maxThreadsPerBlock) {
-      DIE("CascadeV1Policy: threads supera maxThreadsPerBlock");
-    }
-    if (prop.multiProcessorCount <= 0 || prop.maxGridSize[0] <= 0) {
-      DIE("CascadeV1Policy: caratteristiche GPU non valide");
-    }
-
-    size_t blocks_by_work = 1 + ((size_t)Q - 1) / (size_t)threads;
-    size_t target_blocks = (size_t)prop.multiProcessorCount * 2;
-    size_t B_size =
+    uint32_t blocks_by_work = 1 + (Q - 1) / threads;
+    uint32_t target_blocks = prop.multiProcessorCount * 2;
+    uint32_t B_size =
         (blocks_by_work < target_blocks) ? blocks_by_work : target_blocks;
     if (B_size == 0) B_size = 1;
-    if (B_size > (size_t)prop.maxGridSize[0]) {
-      B_size = (size_t)prop.maxGridSize[0];
+    if (B_size > prop.maxGridSize[0]) {
+      B_size = prop.maxGridSize[0];
     }
     const uint32_t B = (uint32_t)B_size;
 
@@ -172,29 +165,23 @@ struct CascadeV1Policy {
     size_t max_C = available_shared / (2 * sizeof(uint32_t));
 
     // Non serve più shared memory di Q stati per frontier.
-    size_t C = (size_t)Q < max_C ? (size_t)Q : max_C;
+    int C = (size_t)Q < max_C ? (size_t)Q : max_C;
 
     if (C == 0) {
       DIE("Shared memory insufficiente per le frontier");
     }
 
     size_t shared_bytes = 2 * C * sizeof(uint32_t);
-
-    if (shared_bytes > INT_MAX) {
-      DIE("Dimensione shared memory non rappresentabile");
-    }
-
     CUDA_CHECK(cudaFuncSetAttribute(
         cascade_v1,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         (int)shared_bytes));
 
-    // W è il numero di warp per blocco.
-    const size_t W = (size_t)threads / 32;
+    const size_t W = (size_t)threads / 32;  // W è il numero di warp per blocco.
     const size_t R = ((size_t)Q > C) ? ((size_t)Q - C) : 0;
     const size_t F = cascade_v1_F(R, W, PAGE_SIZE);
-    // Ogni direzione ha B CTA; ogni CTA può avere due code (current/next).
-    // Capacità di ciascun FreePagesManager = 2*B*F.
+
+    // Capacità di ciascun FreePagesManager = 2*B*F pagine.
     size_t free_pages_capacity_per_direction = 0;
     checked_mul_size(2, (size_t)B, &free_pages_capacity_per_direction);
     checked_mul_size(
@@ -203,17 +190,15 @@ struct CascadeV1Policy {
         &free_pages_capacity_per_direction);
 
     // Due manager e due regioni PoolPage disgiunte:
-    // totale pagine = 4*B*F.
+    // totale pagine = 4*B*F (sia per forward che per backward).
     size_t total_free_pages = 0;
     size_t pool_bytes = 0;
     checked_mul_size(2, free_pages_capacity_per_direction, &total_free_pages);
     checked_mul_size(total_free_pages, sizeof(PoolPage), &pool_bytes);
 
     PoolPage *d_pool = NULL;
-    if (total_free_pages > 0) {
-      CUDA_CHECK(cudaMalloc((void **)&d_pool, pool_bytes));
-      CUDA_CHECK(cudaMemset(d_pool, 0, pool_bytes));
-    }
+    CUDA_CHECK(cudaMalloc((void **)&d_pool, pool_bytes));
+    CUDA_CHECK(cudaMemset(d_pool, 0, pool_bytes));
 
     // FreePagePool contiene due Managers: indice 0 forward, indice 1
     // backward.
@@ -226,7 +211,7 @@ struct CascadeV1Policy {
     cascade_v1<<<grid, threads, shared_bytes>>>(
         i,
         Q,
-        (int)C,
+        C,
         m,
         n,
         c->d_domains,
