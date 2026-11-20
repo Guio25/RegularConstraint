@@ -101,8 +101,10 @@ int main(void) {
       printf("[skip] %s: non implementata\n", impl->name);
       continue;
     }
+    checks = 0;
+    failures = 0;
     test_impl_random(impl, 3000);
+    printf("\n%s: %d controlli, %d falliti\n", impl->name, checks, failures);
   }
-  printf("\n%d controlli, %d falliti\n", checks, failures);
   return failures ? 1 : 0;
 }
