@@ -1,7 +1,7 @@
 #include <assert.h>
 
 #include "cuda_utils.cuh"
-#include "freestack.cuh"
+#include "freepages.cu"
 #include "regular.h"
 #include "regular_common.cuh"
 
@@ -30,7 +30,7 @@ __device__ __forceinline__ void release_overflow_queue(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *d_free_page_ids,
-    FreeStack *stack);
+    FreePagesManager *stack);
 
 __device__ __forceinline__ void overflow_append_state(
     bool active_in_overflow,
@@ -53,7 +53,7 @@ __device__ __forceinline__ void enqueue_next_state(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack,
+    FreePagesManager *stack,
     WarpPageCursor &write_cursor);
 
 __global__ static void cascade_v1(
@@ -90,7 +90,7 @@ __device__ void cascade_forward_v1(
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack);
+    FreePagesManager *stack);
 
 __device__ void cascade_backward_v1(
     int i,
@@ -109,16 +109,154 @@ __device__ void cascade_backward_v1(
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack);
+    FreePagesManager *stack);
+
+// Calcola F(R,W,K) come definita per il dimensionamento del pool.
+// R = Q-C, W = numero di warp per block, K = PAGE_SIZE.
+static size_t cascade_v1_F(size_t R, size_t W, size_t K) {
+  if (R == 0) return 0;
+  if (W == 0 || K == 0) {
+    DIE("cascade_v1_F: W e K devono essere positivi");
+  }
+  if (R < W) return R;
+
+  size_t extra = (R - W) / K;
+  if (extra > SIZE_MAX - W) {
+    DIE("cascade_v1_F: overflow nel calcolo di F");
+  }
+  return W + extra;
+}
 
 // Policy per la nuova versione (es. V1) con griglia e kernel differenti
 struct CascadeV1Policy {
   static void launch(int i, int Q, int m, int n, Ctx *c, int threads) {
-    int num_blocks = ...;
-    size_t shared_bytes = ...;
+    if ((threads % 32) != 0) DIE("CascadeV1Policy: threads non multiplo di 32");
+    int device = 0;
+    cudaDeviceProp prop;
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
-    cascade_v1<<<num_blocks, threads, shared_bytes>>>(
-        i, Q, m, n, c->d_domains, c->d_domsize, c->d_seed_fwd, c->d_seed_bwd, );
+    if (threads > prop.maxThreadsPerBlock) {
+      DIE("CascadeV1Policy: threads supera maxThreadsPerBlock");
+    }
+    if (prop.multiProcessorCount <= 0 || prop.maxGridSize[0] <= 0) {
+      DIE("CascadeV1Policy: caratteristiche GPU non valide");
+    }
+
+    uint32_t blocks_by_work = 1 + (Q - 1) / threads;
+    uint32_t target_blocks = prop.multiProcessorCount * 2;
+    uint32_t B_size =
+        (blocks_by_work < target_blocks) ? blocks_by_work : target_blocks;
+    if (B_size == 0) B_size = 1;
+    if (B_size > (size_t)prop.maxGridSize[0]) {
+      B_size = (size_t)prop.maxGridSize[0];
+    }
+    const uint32_t B = B_size;
+
+    cudaFuncAttributes attr;
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, cascade_v1));
+
+    size_t shared_limit = prop.sharedMemPerBlockOptin;
+    size_t static_shared = attr.sharedSizeBytes;
+
+    if (static_shared >= shared_limit) {
+      DIE("Memoria shared statica superiore al limite disponibile");
+    }
+
+    size_t available_shared = shared_limit - static_shared;
+
+    size_t max_C = available_shared / (2 * sizeof(uint32_t));
+
+    // Non serve più shared memory di Q stati per frontier.
+    size_t C_size = (size_t)Q < max_C ? (size_t)Q : max_C;
+
+    if (C_size == 0) {
+      DIE("Shared memory insufficiente per le frontier");
+    }
+
+    int C = (int)C_size;
+    size_t shared_bytes = 2 * (size_t)C * sizeof(uint32_t);
+
+    if (shared_bytes > INT_MAX) {
+      DIE("Dimensione shared memory non rappresentabile");
+    }
+
+    CUDA_CHECK(cudaFuncSetAttribute(
+        cascade_v1,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)shared_bytes));
+
+    // W è il numero di warp per blocco.
+    const int W = threads / 32;
+    const size_t R = (Q > C) ? (size_t)(Q - C) : 0;
+    const size_t F = cascade_v1_F(R, W, PAGE_SIZE);
+    // Ogni direzione ha B CTA; ogni CTA può avere due code (current/next).
+    // Capacità di ciascun FreePagesManager = 2*B*F.
+    size_t free_pages_capacity_per_direction = 0;
+    checked_mul_size(2, B, &free_pages_capacity_per_direction);
+    checked_mul_size(
+        free_pages_capacity_per_direction,
+        F,
+        &free_pages_capacity_per_direction);
+
+    // Due stack e due regioni PoolPage disgiunte:
+    // totale pagine = 4*B*F.
+    size_t total_free_pages = 0;
+    size_t pool_bytes = 0;
+    checked_mul_size(2, free_pages_capacity_per_direction, &total_free_pages);
+    checked_mul_size(total_free_pages, sizeof(PoolPage), &pool_bytes);
+
+    PoolPage *d_pool = NULL;
+    if (total_free_pages > 0) {
+      CUDA_CHECK(cudaMalloc((void **)&d_pool, pool_bytes));
+      CUDA_CHECK(cudaMemset(d_pool, 0, pool_bytes));
+    }
+
+    // FreePagePool contiene due Managers: indice 0 forward, indice 1
+    // backward.
+    FreePagesPool *free_pages_pool = NULL;
+    free_pages_pool_create(
+        free_pages_pool, free_pages_capacity_per_direction, B);
+
+    dim3 grid(B, 1, 1);
+
+    FreePagesManager *free_pages_manager_forward =
+        &free_pages_pool->d_managers[0];
+    FreePagesManager *free_pages_manager_backward =
+        &free_pages_pool->d_managers[1];
+
+    uint32_t *ids_forward = free_pages_pool->d_free_page_ids;
+    uint32_t *ids_backward = (free_pages_capacity_per_direction > 0)
+                                 ? free_pages_pool->d_free_page_ids +
+                                       free_pages_capacity_per_direction
+                                 : NULL;
+
+    PoolPage *pool_forward = d_pool;
+    PoolPage *pool_backward = (free_pages_capacity_per_direction > 0)
+                                  ? d_pool + free_pages_capacity_per_direction
+                                  : NULL;
+
+    cascade_v1<<<grid, threads, shared_bytes>>>(
+        i,
+        Q,
+        C,
+        m,
+        n,
+        c->d_domains,
+        c->d_domsize,
+        c->d_seed_fwd,
+        c->d_seed_bwd,
+        c->d_delta,
+        c->d_predecessors.pred_offset,
+        c->d_predecessors.pred_entries,
+        c->d_supp,
+        c->d_outdeg,
+        c->d_indeg,
+        c->d_qcount,
+        pool_backward,
+        stack_backward,
+        ids_backward);
+    CUDA_CHECK(cudaGetLastError());
   }
 };
 
@@ -145,7 +283,7 @@ __global__ static void cascade_v1(
     int *__restrict__ qcount,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack) {
+    FreePagesManager *stack) {
   extern __shared__ uint32_t frontiers[];
   if (blockIdx.y == 0) {
     cascade_backward_v1(
@@ -206,7 +344,7 @@ __device__ void cascade_forward_v1(
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack) {
+    FreePagesManager *stack) {
   __shared__ OverflowQueue overflow[2];
   __shared__ int current_count;
   __shared__ int next_count;
@@ -267,6 +405,10 @@ __device__ void cascade_forward_v1(
 
   write_cursor.page_id = PAGE_NIL;
   write_cursor.page_n = PAGE_NIL;
+
+  // --------------------------------------------------
+  // 2. Propagazione forward
+  // --------------------------------------------------
 
   while (current_count > 0 && layer < n) {
     for (int pbase = 0; pbase < current_count; pbase += num_warps) {
@@ -362,8 +504,16 @@ __device__ void cascade_forward_v1(
             write_cursor);
       }
     }
+    // --------------------------------------------------
+    // 4. Rilascio delle pagine della frontier consumata
+    // --------------------------------------------------
+
     release_overflow_queue(
         tid, overflow[current_frontier], pool, free_page_ids, stack);
+
+    // --------------------------------------------------
+    // 5. Scambio delle frontier
+    // --------------------------------------------------
 
     ++layer;
     current_frontier = 1 - current_frontier;
@@ -380,6 +530,11 @@ __device__ void cascade_forward_v1(
     write_cursor.page_n = PAGE_NIL;
     __syncthreads();
   }
+
+  // --------------------------------------------------
+  // 6. Pulizia finale
+  // --------------------------------------------------
+
   release_overflow_queue(
       tid, overflow[current_frontier], pool, free_page_ids, stack);
 
@@ -392,7 +547,7 @@ __device__ __forceinline__ void release_overflow_queue(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *d_free_page_ids,
-    FreeStack *stack) {
+    FreePagesManager *stack) {
   __syncthreads();
 
   if (tid == 0) {
@@ -401,7 +556,7 @@ __device__ __forceinline__ void release_overflow_queue(
     while (page_id != PAGE_NIL) {
       uint32_t next_page = pool[page_id].next_page;
       // Restituisco la pagina al pool globale.
-      freestack_push(stack, d_free_page_ids, page_id);
+      FreePagesManager_push(stack, d_free_page_ids, page_id);
 
       page_id = next_page;
     }
@@ -487,7 +642,7 @@ __device__ __forceinline__ void enqueue_next_state(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack,
+    FreePagesManager *stack,
     WarpPageCursor &write_cursor) {
   // Prenotazione univoca della posizione nella frontier.
   int pos = warp_aggregated_reserve((int *)count, inserted, lane);
@@ -512,7 +667,7 @@ __device__ __forceinline__ void enqueue_next_state(
     int allocated_pages = queue.count;
 
     for (int p = allocated_pages; p < required_pages; ++p) {
-      uint32_t page_id = freestack_pop(stack, free_page_ids);
+      uint32_t page_id = FreePagesManager_pop(stack, free_page_ids);
 
       pool[page_id].count = 0;
       pool[page_id].next_page = PAGE_NIL;
@@ -564,7 +719,7 @@ __device__ void cascade_backward_v1(
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreeStack *stack) {
+    FreePagesManager *stack) {
   __shared__ int current_count;
   __shared__ int next_count;
   __shared__ int max_pred_degree;
@@ -772,8 +927,6 @@ __device__ void cascade_backward_v1(
             stack,
             write_cursor);
       }
-
-      __syncthreads();
     }
 
     // --------------------------------------------------
@@ -787,8 +940,8 @@ __device__ void cascade_backward_v1(
     // 5. Scambio delle frontier
     // --------------------------------------------------
 
-    current_frontier = 1 - current_frontier;
     --layer;
+    current_frontier = 1 - current_frontier;
 
     if (tid == 0) {
       current_count = next_count;

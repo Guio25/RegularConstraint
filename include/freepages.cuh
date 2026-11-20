@@ -11,12 +11,12 @@ typedef struct {
 } FreePagesManager;
 
 typedef struct {
-  FreePagesManager *d_stacks;  // Stack device: [0] forward, [1] backward
-  uint32_t *d_free_page_ids;   // Array contiguo degli identificativi liberi
-  void *d_block_memory;        // Puntatore alla memoria CUDA allocata
+  FreePagesManager *d_managers;  //[0] forward, [1] backward
+  uint32_t *d_free_page_ids;     // Array contiguo degli identificativi liberi
+  void *d_block_memory;          // Puntatore alla memoria CUDA allocata
 } FreePagesPool;
 
-void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B);
+void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B);
 
 void free_pages_pool_destroy(FreePagesPool *storage);
 

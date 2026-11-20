@@ -27,7 +27,7 @@ __global__ void free_pages_pool_init_kernel(
   }
 }
 
-void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B) {
+void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B) {
   if (storage == NULL || capacity == 0) {
     CUDA_CHECK(cudaErrorInvalidValue);
   }
@@ -37,7 +37,7 @@ void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B) {
   }
 
   storage->d_block_memory = NULL;
-  storage->d_stacks = NULL;
+  storage->d_managers = NULL;
   storage->d_free_page_ids = NULL;
 
   size_t sz_stacks = 0;
@@ -45,11 +45,10 @@ void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B) {
   checked_mul_size(2, sizeof(FreePagesManager), &sz_stacks);
 
   if (capacity > 0) {
-    if ((size_t)capacity > SIZE_MAX / 2) {
+    if (capacity > SIZE_MAX / 2) {
       CUDA_CHECK(cudaErrorInvalidValue);
     }
-    size_t total_ids = 2 * (size_t)capacity;
-    checked_mul_size((size_t)2 * capacity, sizeof(uint32_t), &sz_free_ids);
+    checked_mul_size(2 * capacity, sizeof(uint32_t), &sz_free_ids);
   }
 
   size_t off_stacks = 0;
@@ -66,7 +65,7 @@ void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B) {
   storage->d_block_memory = d_block_memory;
 
   char *base = (char *)d_block_memory;
-  storage->d_stacks = (FreePagesManager *)(base + off_stacks);
+  storage->d_managers = (FreePagesManager *)(base + off_stacks);
   if (capacity > 0)
     storage->d_free_page_ids = (uint32_t *)(base + off_free_ids);
 
@@ -78,7 +77,7 @@ void free_pages_pool_create(FreePagesPool *storage, uint32_t capacity, int B) {
 
   dim3 grid(blocks_x, 2);
   free_pages_pool_init_kernel<<<grid, threads>>>(
-      storage->d_stacks, storage->d_free_page_ids, capacity);
+      storage->d_managers, storage->d_free_page_ids, capacity);
 
   CUDA_CHECK(cudaGetLastError());
 }
@@ -91,6 +90,6 @@ void FreePagesManager_destroy(FreePagesPool *storage) {
   }
 
   storage->d_block_memory = NULL;
-  storage->d_stacks = NULL;
+  storage->d_managers = NULL;
   storage->d_free_page_ids = NULL;
 }
