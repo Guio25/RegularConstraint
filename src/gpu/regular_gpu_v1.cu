@@ -558,7 +558,6 @@ __device__ __forceinline__ void release_overflow_queue(
       size_t next_page = pool[page_id].next_page;
       // Restituisco la pagina al pool globale.
       free_pages_manager_push(manager, d_free_page_ids, page_id);
-
       page_id = next_page;
     }
 
