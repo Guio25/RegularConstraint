@@ -5,6 +5,12 @@
 
 #include "regular.h"
 
+/* All'inizio del file */
+#ifndef TEST_DEBUG
+#define TEST_DEBUG 1 /* 1 = debug (default), 0 = release */
+#endif
+
+#if TEST_DEBUG
 static int failures = 0, checks = 0;
 #define CHECK(cond, ...)   \
   do {                     \
@@ -16,6 +22,9 @@ static int failures = 0, checks = 0;
       printf("\n");        \
     }                      \
   } while (0)
+#else
+#define CHECK(cond, ...) ((void)0)
+#endif
 
 static void test_paper_example(void) {
   printf("[test] esempio 1 del paper\n");

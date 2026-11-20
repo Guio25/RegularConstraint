@@ -7,6 +7,11 @@ ARG4 ?= 30
 ARG5 ?= 20
 ARG6 ?= 1
 
+TEST_DEBUG ?= 0
+ifeq ($(TEST_DEBUG),1)
+  CFLAGS += -DTEST_DEBUG=1
+endif
+
 CC   ?= gcc
 NVCC ?= nvcc
 
@@ -103,6 +108,10 @@ $(BUILD_DIR) $(BIN_DIR):
 test: $(BIN_DIR)/test_regular
 	./$<
 
+test-debug:
+	$(MAKE) TEST_DEBUG=1 test
+
+
 # Benchmark
 bench: $(BIN_DIR)/bench
 	./$< $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6)
@@ -114,6 +123,9 @@ gpu:
 # Test CUDA
 gpu-test:
 	$(MAKE) USE_CUDA=1 test
+
+gpu-test-debug:
+	$(MAKE) USE_CUDA=1 TEST_DEBUG=1 test
 
 # Benchmark CUDA
 gpu-bench:
