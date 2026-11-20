@@ -1,6 +1,4 @@
 
-#include "common.h"
-#include "cuda_utils.cuh"
 #include "freepages.cuh"
 
 // Inizializza entrambe le FreePagesManager: forward (blockIdx.y = 0) & backward
@@ -82,7 +80,7 @@ void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-void FreePagesManager_destroy(FreePagesPool *storage) {
+void free_pages_pool_destroy(FreePagesPool *storage) {
   if (storage == NULL) return;
 
   if (storage->d_block_memory != NULL) {

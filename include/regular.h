@@ -1,7 +1,7 @@
 /* regular.h - interfaccia COMUNE a tutte le implementazioni del vincolo
  * regular(x, M).
  *
- * CPU ricalcolo, CPU incrementale, GPU V0, V2, V3... implementano tutte
+ * CPU ,GPU V0, V2, V3... implementano tutte
  * RegularImpl, cosi' test e benchmark restano identici e si confrontano
  * mettendo le versioni in fila.
  *

@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "common.h"
+#include "cuda_utils.cuh"
 
 typedef struct {
   uint32_t len;  // Numero di identificativi attualmente disponibili
@@ -20,6 +21,10 @@ void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B);
 
 void free_pages_pool_destroy(FreePagesPool *storage);
 
+__device__ __forceinline__ void FreePagesManager_error(int *error_flag) {
+  atomicExch(error_flag, 1);
+}
+
 __device__ __forceinline__ void free_pages_manager_lock(FreePagesManager *s) {
   while (atomicCAS(&s->lock, 0, 1) != 0) {
   }
@@ -36,9 +41,7 @@ __device__ __forceinline__ uint32_t
 FreePagesManager_pop(FreePagesManager *s, uint32_t *states) {
   free_pages_manager_lock(s);
 
-  if (s->len <= 0) {
-    DIE("free list node length less than zero");
-  }
+  // if (s->len <= 0) CUDA_CHECK(cudaErrorInvalidValue);
   s->len--;
   uint32_t idx = states[s->len];
 
@@ -51,12 +54,8 @@ __device__ __forceinline__ void
 FreePagesManager_push(FreePagesManager *s, uint32_t *states, uint32_t idx) {
   free_pages_manager_lock(s);
 
-  if (idx >= s->cap) {
-    DIE("idx out of bound from free node list");
-  }
-  if (s->len >= s->cap) {
-    DIE("free node lits length greater than capacity allocated");
-  }
+  // if (idx >= s->cap) CUDA_CHECK(cudaErrorInvalidValue);
+  // if (s->len >= s->cap) CUDA_CHECK(cudaErrorInvalidValue);
   states[s->len] = idx;
   s->len++;
 

@@ -1,7 +1,7 @@
 #include <assert.h>
 
 #include "cuda_utils.cuh"
-#include "freepages.cu"
+#include "freepages.cuh"
 #include "regular.h"
 #include "regular_common.cuh"
 
@@ -30,7 +30,7 @@ __device__ __forceinline__ void release_overflow_queue(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *d_free_page_ids,
-    FreePagesManager *stack);
+    FreePagesManager *manager);
 
 __device__ __forceinline__ void overflow_append_state(
     bool active_in_overflow,
@@ -47,13 +47,13 @@ __device__ __forceinline__ void enqueue_next_state(
     uint32_t q_to_insert,
     int lane,
     int tid,
-    volatile int *next_count,
+    int *count,
     uint32_t *next_frontier,
     int C,
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack,
+    FreePagesManager *manager,
     WarpPageCursor &write_cursor);
 
 __global__ static void cascade_v1(
@@ -88,14 +88,14 @@ __device__ void cascade_forward_v1(
     int *__restrict__ domains_size,
     const uint8_t *__restrict__ seed_fwd,
     const int *__restrict__ delta,
+    uint8_t *__restrict__ supp,
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
     int *__restrict__ qcount,
-    uint8_t *__restrict__ supp,
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack);
+    FreePagesManager *manager);
 
 __device__ void cascade_backward_v1(
     int i,
@@ -107,14 +107,14 @@ __device__ void cascade_backward_v1(
     const uint8_t *__restrict__ seed_bwd,
     const size_t *__restrict__ pred_offset,
     const uint2 *__restrict__ pred_entries,
+    uint8_t *__restrict__ supp,
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
     int *__restrict__ qcount,
-    uint8_t *__restrict__ supp,
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack);
+    FreePagesManager *manager);
 
 // Calcola F(R,W,K) come definita per il dimensionamento del pool.
 // R = Q-C, W = numero di warp per block, K = PAGE_SIZE.
@@ -203,7 +203,7 @@ struct CascadeV1Policy {
         F,
         &free_pages_capacity_per_direction);
 
-    // Due stack e due regioni PoolPage disgiunte:
+    // Due manager e due regioni PoolPage disgiunte:
     // totale pagine = 4*B*F.
     size_t total_free_pages = 0;
     size_t pool_bytes = 0;
@@ -327,10 +327,10 @@ __global__ static void cascade_v1(
         domains_size,
         seed_fwd,
         delta,
+        supp,
         outdeg,
         indeg,
         qcount,
-        supp,
         frontiers,
         pool_forward,
         free_pages_ids_forward,
@@ -348,14 +348,14 @@ __device__ void cascade_forward_v1(
     int *__restrict__ domains_size,
     const uint8_t *__restrict__ seed_fwd,
     const int *__restrict__ delta,
+    uint8_t *__restrict__ supp,
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
     int *__restrict__ qcount,
-    uint8_t *__restrict__ supp,
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack) {
+    FreePagesManager *manager) {
   __shared__ OverflowQueue overflow[2];
   __shared__ int current_count;
   __shared__ int next_count;
@@ -410,7 +410,7 @@ __device__ void cascade_forward_v1(
         overflow[current_frontier],
         pool,
         free_page_ids,
-        stack,
+        manager,
         write_cursor);
   }
 
@@ -462,7 +462,7 @@ __device__ void cascade_forward_v1(
         bool inserted = false;
         bool removed = false;
         uint32_t q_to_insert = 0;
-        if (j < m) {
+        if (valid_q && j < m) {
           int q_dst = delta[(size_t)q * m + j];
 
           if (q_dst >= 0 && q_dst < Q) {
@@ -511,7 +511,7 @@ __device__ void cascade_forward_v1(
             overflow[1 - current_frontier],
             pool,
             free_page_ids,
-            stack,
+            manager,
             write_cursor);
       }
     }
@@ -520,7 +520,7 @@ __device__ void cascade_forward_v1(
     // --------------------------------------------------
 
     release_overflow_queue(
-        tid, overflow[current_frontier], pool, free_page_ids, stack);
+        tid, overflow[current_frontier], pool, free_page_ids, manager);
 
     // --------------------------------------------------
     // 5. Scambio delle frontier
@@ -547,10 +547,10 @@ __device__ void cascade_forward_v1(
   // --------------------------------------------------
 
   release_overflow_queue(
-      tid, overflow[current_frontier], pool, free_page_ids, stack);
+      tid, overflow[current_frontier], pool, free_page_ids, manager);
 
   release_overflow_queue(
-      tid, overflow[1 - current_frontier], pool, free_page_ids, stack);
+      tid, overflow[1 - current_frontier], pool, free_page_ids, manager);
 }
 
 __device__ __forceinline__ void release_overflow_queue(
@@ -558,7 +558,7 @@ __device__ __forceinline__ void release_overflow_queue(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *d_free_page_ids,
-    FreePagesManager *stack) {
+    FreePagesManager *manager) {
   __syncthreads();
 
   if (tid == 0) {
@@ -567,7 +567,7 @@ __device__ __forceinline__ void release_overflow_queue(
     while (page_id != PAGE_NIL) {
       uint32_t next_page = pool[page_id].next_page;
       // Restituisco la pagina al pool globale.
-      FreePagesManager_push(stack, d_free_page_ids, page_id);
+      FreePagesManager_push(manager, d_free_page_ids, page_id);
 
       page_id = next_page;
     }
@@ -628,17 +628,16 @@ __device__ __forceinline__ void overflow_append_state(
 
   if (active_in_overflow && base_page_id != PAGE_NIL) {
     uint32_t page_id = base_page_id;
-
+    assert(base_page_id != PAGE_NIL);
+    assert(page_n == base_page_n || page_n == base_page_n + 1u);
     // Con PAGE_SIZE=128 un warp può raggiungere
     // al massimo due pagine consecutive.
     if (page_n == base_page_n + 1u) {
       page_id = pool[base_page_id].next_page;
     }
-
-    if (page_id != PAGE_NIL) {
-      pool[page_id].states[offset] = q;
-      atomicAdd(&pool[page_id].count, 1u);
-    }
+    assert(page_id != PAGE_NIL);
+    pool[page_id].states[offset] = q;
+    atomicAdd(&pool[page_id].count, 1u);
   }
 }
 
@@ -653,10 +652,10 @@ __device__ __forceinline__ void enqueue_next_state(
     OverflowQueue &queue,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack,
+    FreePagesManager *manager,
     WarpPageCursor &write_cursor) {
   // Prenotazione univoca della posizione nella frontier.
-  int pos = warp_aggregated_reserve((int *)count, inserted, lane);
+  int pos = warp_aggregated_reserve(count, inserted, lane);
 
   bool to_shared = inserted && pos < C;
   bool to_overflow = inserted && pos >= C;
@@ -678,8 +677,8 @@ __device__ __forceinline__ void enqueue_next_state(
     int allocated_pages = queue.count;
 
     for (int p = allocated_pages; p < required_pages; ++p) {
-      uint32_t page_id = FreePagesManager_pop(stack, free_page_ids);
-
+      uint32_t page_id = FreePagesManager_pop(manager, free_page_ids);
+      assert(page_id != PAGE_NIL);
       pool[page_id].count = 0;
       pool[page_id].next_page = PAGE_NIL;
 
@@ -730,7 +729,7 @@ __device__ void cascade_backward_v1(
     uint32_t *__restrict__ frontiers,
     PoolPage *pool,
     uint32_t *free_page_ids,
-    FreePagesManager *stack) {
+    FreePagesManager *manager) {
   __shared__ int current_count;
   __shared__ int next_count;
   __shared__ int max_pred_degree;
@@ -797,7 +796,7 @@ __device__ void cascade_backward_v1(
         overflow[current_frontier],
         pool,
         free_page_ids,
-        stack,
+        manager,
         write_cursor);
   }
 
@@ -935,7 +934,7 @@ __device__ void cascade_backward_v1(
             overflow[1 - current_frontier],
             pool,
             free_page_ids,
-            stack,
+            manager,
             write_cursor);
       }
     }
@@ -945,7 +944,7 @@ __device__ void cascade_backward_v1(
     // --------------------------------------------------
 
     release_overflow_queue(
-        tid, overflow[current_frontier], pool, free_page_ids, stack);
+        tid, overflow[current_frontier], pool, free_page_ids, manager);
 
     // --------------------------------------------------
     // 5. Scambio delle frontier
@@ -976,10 +975,10 @@ __device__ void cascade_backward_v1(
   // --------------------------------------------------
 
   release_overflow_queue(
-      tid, overflow[current_frontier], pool, free_page_ids, stack);
+      tid, overflow[current_frontier], pool, free_page_ids, manager);
 
   release_overflow_queue(
-      tid, overflow[1 - current_frontier], pool, free_page_ids, stack);
+      tid, overflow[1 - current_frontier], pool, free_page_ids, manager);
 }
 
 extern "C" const RegularImpl regular_gpu_v1 = {

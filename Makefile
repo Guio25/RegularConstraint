@@ -1,18 +1,19 @@
-
 # Makefile - build CPU e CUDA
+
 ARG1 ?= 50
 ARG2 ?= 10
 ARG3 ?= 40
 ARG4 ?= 30
 ARG5 ?= 20
 ARG6 ?= 1
-CC      ?= gcc
-NVCC    ?= nvcc
 
-CFLAGS  ?= -O2 -g -std=c11 -Wall -Wextra -Wpedantic
-CFLAGS  += -MMD -MP
+CC   ?= gcc
+NVCC ?= nvcc
 
-NVCCFLAGS ?= -O2 -g 
+CFLAGS ?= -O2 -g -std=c11 -Wall -Wextra -Wpedantic
+CFLAGS += -MMD -MP
+
+NVCCFLAGS ?= -O2 -g
 NVCCFLAGS += -arch=sm_52
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -Iinclude
@@ -30,9 +31,11 @@ BIN_DIR   := bin/cuda
 
 CPPFLAGS += -DUSE_CUDA
 
-GPU_OBJ := $(BUILD_DIR)/regular_gpu_v0.o
+# Rileva automaticamente tutti i sorgenti GPU in src/gpu/ (incluso freepages.cu)
+GPU_SRC := $(wildcard src/gpu/*.cu)
+GPU_OBJ := $(patsubst src/gpu/%.cu,$(BUILD_DIR)/%.o,$(GPU_SRC))
 
-LINKER := $(NVCC)
+LINKER    := $(NVCC)
 LINKFLAGS := $(NVCCFLAGS)
 
 else
@@ -40,26 +43,31 @@ else
 BUILD_DIR := build/cpu
 BIN_DIR   := bin
 
-GPU_OBJ :=
-LINKER := $(CC)
+GPU_OBJ   :=
+LINKER    := $(CC)
 LINKFLAGS :=
 
-endif
-
-# AddressSanitizer + UBSan
+# AddressSanitizer + UBSan (solo su build CPU; nvcc non supporta -fsanitize)
 ifdef SAN
 CFLAGS  += -fsanitize=address,undefined -fno-omit-frame-pointer -O1
 LDFLAGS += -fsanitize=address,undefined
 endif
 
+endif
+
 # Sorgenti CPU
-LIB_SRC = src/common.c src/rng.c src/dfa.c src/domains.c src/brute.c \
-           src/regular_serial.c \
-          src/regular_impls.c src/stateset.c
+LIB_SRC := \
+	src/common.c \
+	src/rng.c \
+	src/dfa.c \
+	src/domains.c \
+	src/brute.c \
+	src/regular_serial.c \
+	src/regular_impls.c \
+	src/stateset.c
 
-LIB_OBJ = $(LIB_SRC:src/%.c=$(BUILD_DIR)/%.o)
-
-ALL_OBJ = $(GPU_OBJ)
+LIB_OBJ := $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(LIB_SRC))
+ALL_OBJ := $(GPU_OBJ)
 
 # Target principali
 all: $(BIN_DIR)/bench $(BIN_DIR)/test_regular
@@ -79,10 +87,10 @@ $(BUILD_DIR)/%.o: src/%.c | $(BUILD_DIR)
 $(BUILD_DIR)/%.o: tests/%.c | $(BUILD_DIR)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-# Compilazione CUDA
+# Compilazione sorgenti CUDA (qualsiasi file .cu in src/gpu/)
 ifeq ($(USE_CUDA),1)
 
-$(GPU_OBJ): src/gpu/regular_gpu_v0.cu $(wildcard include/*.h) | $(BUILD_DIR)
+$(BUILD_DIR)/%.o: src/gpu/%.cu $(wildcard include/*.h include/*.cuh) | $(BUILD_DIR)
 	$(NVCC) $(NVCCFLAGS) $(CPPFLAGS) -c $< -o $@
 
 endif
@@ -98,6 +106,7 @@ test: $(BIN_DIR)/test_regular
 # Benchmark
 bench: $(BIN_DIR)/bench
 	./$< $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6)
+
 # Build CUDA
 gpu:
 	$(MAKE) USE_CUDA=1 all
@@ -108,11 +117,15 @@ gpu-test:
 
 # Benchmark CUDA
 gpu-bench:
-	$(MAKE) USE_CUDA=1 bench ARG1=$(ARG1) ARG2=$(ARG2) ARG3=$(ARG3) ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6)
+	$(MAKE) USE_CUDA=1 bench \
+		ARG1=$(ARG1) ARG2=$(ARG2) ARG3=$(ARG3) \
+		ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6)
+
 # Pulizia
 clean:
 	rm -rf build bin
 
+# Dipendenze automatiche
 -include $(wildcard build/cpu/*.d build/cuda/*.d)
 
 .PHONY: all test bench gpu gpu-test gpu-bench clean

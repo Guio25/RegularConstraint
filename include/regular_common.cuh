@@ -35,7 +35,7 @@ void *gpu_v0_create(const Dfa *dfa, int n);
 void gpu_v0_destroy(void *p);
 RegStatus gpu_v0_filter(void *p, Domains *dom);
 
-__global__ static void remove_ij(
+__global__ void remove_ij(
     int i,
     int n,
     int Q,
