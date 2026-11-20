@@ -4,21 +4,21 @@
 // Inizializza entrambe le FreePagesManager: forward (blockIdx.y = 0) & backward
 // (blockIdx.y = 1)
 __global__ void free_pages_pool_init_kernel(
-    FreePagesManager *__restrict__ stacks,
-    uint32_t *__restrict__ free_ids,
-    uint32_t capacity) {
+    FreePagesManager *__restrict__ manager,
+    size_t *__restrict__ free_ids,
+    size_t capacity) {
   uint32_t dir = blockIdx.y;
-  uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  uint32_t stride = gridDim.x * blockDim.x;
+  size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  size_t stride = gridDim.x * blockDim.x;
 
-  uint32_t *base = free_ids + (size_t)dir * capacity;
+  size_t *base = free_ids + dir * capacity;
 
-  for (uint32_t i = tid; i < capacity; i += stride) {
+  for (size_t i = tid; i < capacity; i += stride) {
     base[i] = i;
   }
 
   if (tid == 0) {
-    FreePagesManager *s = &stacks[dir];
+    FreePagesManager *s = &manager[dir];
     s->len = capacity;
     s->cap = capacity;
     s->lock = 0;
@@ -38,22 +38,22 @@ void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B) {
   storage->d_managers = NULL;
   storage->d_free_page_ids = NULL;
 
-  size_t sz_stacks = 0;
+  size_t sz_manager = 0;
   size_t sz_free_ids = 0;
-  checked_mul_size(2, sizeof(FreePagesManager), &sz_stacks);
+  checked_mul_size(2, sizeof(FreePagesManager), &sz_manager);
 
   if (capacity > 0) {
     if (capacity > SIZE_MAX / 2) {
       CUDA_CHECK(cudaErrorInvalidValue);
     }
-    checked_mul_size(2 * capacity, sizeof(uint32_t), &sz_free_ids);
+    checked_mul_size(2 * capacity, sizeof(size_t), &sz_free_ids);
   }
 
-  size_t off_stacks = 0;
+  size_t off_manager = 0;
   size_t off_free_ids = 0;
   size_t offset = 0;
 
-  reserve_region(&offset, sz_stacks, GPU_ALIGNMENT, &off_stacks);
+  reserve_region(&offset, sz_manager, GPU_ALIGNMENT, &off_manager);
   if (capacity > 0)
     reserve_region(&offset, sz_free_ids, GPU_ALIGNMENT, &off_free_ids);
 
@@ -63,16 +63,16 @@ void free_pages_pool_create(FreePagesPool *storage, size_t capacity, int B) {
   storage->d_block_memory = d_block_memory;
 
   char *base = (char *)d_block_memory;
-  storage->d_managers = (FreePagesManager *)(base + off_stacks);
-  if (capacity > 0)
-    storage->d_free_page_ids = (uint32_t *)(base + off_free_ids);
+  storage->d_managers = (FreePagesManager *)(base + off_manager);
+  if (capacity > 0) storage->d_free_page_ids = (size_t *)(base + off_free_ids);
 
   if (capacity == 0) return;
 
   const uint32_t threads = 256;
-  uint32_t blocks_x = 1 + (capacity - 1) / threads;
-  if (B > 0 && blocks_x > (uint32_t)B) blocks_x = (uint32_t)B;
+  size_t raw_blocks_x = 1 + (capacity - 1) / threads;
+  if (B > 0 && raw_blocks_x > (uint32_t)B) raw_blocks_x = (size_t)B;
 
+  uint32_t blocks_x = (uint32_t)raw_blocks_x;
   dim3 grid(blocks_x, 2);
   free_pages_pool_init_kernel<<<grid, threads>>>(
       storage->d_managers, storage->d_free_page_ids, capacity);
