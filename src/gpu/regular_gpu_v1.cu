@@ -59,6 +59,7 @@ __device__ __forceinline__ void enqueue_next_state(
 __global__ static void cascade_v1(
     int i,
     int Q,
+    int C,
     int m,
     int n,
     uint8_t *__restrict__ domains,
@@ -71,7 +72,11 @@ __global__ static void cascade_v1(
     uint8_t *__restrict__ supp,
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
-    int *__restrict__ qcount);
+    int *__restrict__ qcount,
+    PoolPage *pool_base,
+    uint32_t *free_page_ids_base,
+    FreePagesManager *managers,
+    size_t free_pages_capacity_per_direction);
 
 __device__ void cascade_forward_v1(
     int i,
@@ -168,14 +173,13 @@ struct CascadeV1Policy {
     size_t max_C = available_shared / (2 * sizeof(uint32_t));
 
     // Non serve più shared memory di Q stati per frontier.
-    size_t C_size = (size_t)Q < max_C ? (size_t)Q : max_C;
+    size_t C = (size_t)Q < max_C ? (size_t)Q : max_C;
 
-    if (C_size == 0) {
+    if (C == 0) {
       DIE("Shared memory insufficiente per le frontier");
     }
 
-    int C = (int)C_size;
-    size_t shared_bytes = 2 * (size_t)C * sizeof(uint32_t);
+    size_t shared_bytes = 2 * C * sizeof(uint32_t);
 
     if (shared_bytes > INT_MAX) {
       DIE("Dimensione shared memory non rappresentabile");
@@ -218,23 +222,7 @@ struct CascadeV1Policy {
     free_pages_pool_create(
         free_pages_pool, free_pages_capacity_per_direction, B);
 
-    dim3 grid(B, 1, 1);
-
-    FreePagesManager *free_pages_manager_forward =
-        &free_pages_pool->d_managers[0];
-    FreePagesManager *free_pages_manager_backward =
-        &free_pages_pool->d_managers[1];
-
-    uint32_t *ids_forward = free_pages_pool->d_free_page_ids;
-    uint32_t *ids_backward = (free_pages_capacity_per_direction > 0)
-                                 ? free_pages_pool->d_free_page_ids +
-                                       free_pages_capacity_per_direction
-                                 : NULL;
-
-    PoolPage *pool_forward = d_pool;
-    PoolPage *pool_backward = (free_pages_capacity_per_direction > 0)
-                                  ? d_pool + free_pages_capacity_per_direction
-                                  : NULL;
+    dim3 grid(B, 2, 1);
 
     cascade_v1<<<grid, threads, shared_bytes>>>(
         i,
@@ -253,10 +241,13 @@ struct CascadeV1Policy {
         c->d_outdeg,
         c->d_indeg,
         c->d_qcount,
-        pool_backward,
-        stack_backward,
-        ids_backward);
+        d_pool,
+        free_pages_pool->d_free_page_ids,
+        free_pages_pool->d_managers,
+        free_pages_capacity_per_direction);
     CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaFree(d_pool));
+    free_pages_pool_destroy(free_pages_pool);
   }
 };
 
@@ -281,11 +272,22 @@ __global__ static void cascade_v1(
     int *__restrict__ outdeg,
     int *__restrict__ indeg,
     int *__restrict__ qcount,
-    PoolPage *pool,
-    uint32_t *free_page_ids,
-    FreePagesManager *stack) {
+    PoolPage *pool_base,
+    uint32_t *free_page_ids_base,
+    FreePagesManager *managers,
+    size_t free_pages_capacity_per_direction) {
   extern __shared__ uint32_t frontiers[];
   if (blockIdx.y == 0) {
+    PoolPage *pool_backward = NULL;
+    uint32_t *free_page_ids_backward = NULL;
+
+    if (free_pages_capacity_per_direction > 0) {
+      pool_backward = pool_base + free_pages_capacity_per_direction;
+      free_page_ids_backward =
+          free_page_ids_base + free_pages_capacity_per_direction;
+    }
+    FreePagesManager *manager_backward = &managers[1];
+
     cascade_backward_v1(
         i,
         Q,
@@ -301,11 +303,20 @@ __global__ static void cascade_v1(
         indeg,
         qcount,
         frontiers,
-        pool,
-        free_page_ids,
-        stack);
+        pool_backward,
+        free_page_ids_backward,
+        manager_backward);
   }
   if (blockIdx.y == 1) {
+    PoolPage *pool_forward = nullptr;
+    uint32_t *free_pages_ids_forward = nullptr;
+
+    if (free_pages_capacity_per_direction > 0) {
+      pool_forward = pool_base;
+      free_pages_ids_forward = free_page_ids_base;
+    }
+
+    FreePagesManager *manager_forward = &managers[0];
     cascade_forward_v1(
         i,
         Q,
@@ -321,9 +332,9 @@ __global__ static void cascade_v1(
         qcount,
         supp,
         frontiers,
-        pool,
-        free_page_ids,
-        stack);
+        pool_forward,
+        free_pages_ids_forward,
+        manager_forward);
   }
 }
 
