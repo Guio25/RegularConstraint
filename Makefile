@@ -31,7 +31,7 @@ BIN_DIR   := bin/cuda
 
 CPPFLAGS += -DUSE_CUDA
 
-# Rileva automaticamente tutti i sorgenti GPU in src/gpu/ (incluso freepages.cu)
+# Rileva automaticamente tutti i sorgenti GPU in src/gpu/ 
 GPU_SRC := $(wildcard src/gpu/*.cu)
 GPU_OBJ := $(patsubst src/gpu/%.cu,$(BUILD_DIR)/%.o,$(GPU_SRC))
 
