@@ -374,14 +374,14 @@ RegStatus gpu_v0_filter(void *p, Domains *dom) {
   dim3 grid_2d((Q + BX - 1) / BX, (m + BY - 1) / BY, 1);
   dim3 grid_3d((Q + BX - 1) / BX, (m + BY - 1) / BY, n);
 
-  for (int i = 0; i < n; ++i) {
+  for (int i = 0; i < n - 1; ++i) {
     const uint8_t *reach_cur = d_reach + (size_t)i * Q;
     uint8_t *reach_next = d_reach + (size_t)(i + 1) * Q;
     forward_layer<<<grid_2d, block, 0, stream_forward>>>(
         i, Q, m, reach_cur, reach_next, c->d_domains, c->d_deltaT);
   }
 
-  for (int i = n - 1; i >= 0; --i) {
+  for (int i = n - 1; i > 0; --i) {
     uint8_t *can_reach_final_cur = d_can_reach_final + (size_t)i * Q;
     const uint8_t *can_reach_final_next =
         d_can_reach_final + (size_t)(i + 1) * Q;
