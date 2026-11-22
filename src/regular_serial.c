@@ -241,7 +241,7 @@ static RegStatus inc_filter(void *p, Domains *dom) {
 
   unsigned int *mark; /* nstates marcature temporanee */
   mark = xcalloc((size_t)Q, sizeof *mark);
-  uint8_t *alive; /* (n + 1) * Q */
+  uint8_t *alive; /* 2 * Q */
   alive = xcalloc(2 * (size_t)Q, sizeof *alive);
 
   /* forward: N_0 = {q0}; N_{i+1} = stati raggiunti da N_i con valori in D_i
