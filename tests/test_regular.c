@@ -91,7 +91,11 @@ static void test_impl_random(const RegularImpl *impl, int trials) {
         sg = impl->remove_value(ctx, got, i, j);
         DOM(want, i, j) = 0;
         sw = brute_filter(M, want);
-        CHECK(sg == sw, "trial %d step %d: stato diverso", t, step);
+        CHECK(
+            sg == sw,
+            "trial %d step %d: soddisfacibilità del vincolo non coincidente",
+            t,
+            step);
         if (sg == REG_OK && sw == REG_OK)
           CHECK(
               domains_equal(got, want),
