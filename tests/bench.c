@@ -291,8 +291,8 @@ static int run_one_impl(
       done,
       density,
       1e3 * t_filter / done,
-      n_assign ? 1e6 * t_assign / n_assign : 0.0,
-      n_rem ? 1e6 * t_assign / n_rem : 0.0);
+      n_assign ? 1e3 * t_assign / n_assign : 0.0,
+      n_rem ? 1e3 * t_assign / n_rem : 0.0);
 
   fflush(stdout);
   return WORKER_OK;
@@ -391,7 +391,7 @@ int main(int argc, char **argv) {
   /* Una sola intestazione CSV, scritta dal processo principale. */
   printf(
       "impl,n,m,Q,reps,density,filter_ms,"
-      "per_assign_us,per_removal_us\n");
+      "per_assign_ms,per_removal_ms\n");
   fflush(stdout);
 
   for (int k = 0; REGULAR_IMPLS[k]; k++) {

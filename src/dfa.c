@@ -19,8 +19,12 @@ void dfa_free(Dfa *d) {
   free(d);
 }
 
-Dfa *dfa_random(int nstates, int nsyms, double p_undef, double p_final,
-                Rng *rng) {
+Dfa *dfa_random(
+    int nstates,
+    int nsyms,
+    double p_undef,
+    double p_final,
+    Rng *rng) {
   Dfa *d = dfa_create(nstates, nsyms);
   for (int k = 0; k < nstates; k++) {
     for (int j = 0; j < nsyms; j++)
