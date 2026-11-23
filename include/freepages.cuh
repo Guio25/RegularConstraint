@@ -41,7 +41,10 @@ __device__ __forceinline__ size_t
 free_pages_manager_pop(FreePagesManager *manager, size_t *free_page_ids) {
   free_pages_manager_lock(manager);
 
-  if (manager->len == 0) return PAGE_NIL;
+  if (manager->len == 0) {
+    free_pages_manager_unlock(manager);
+    return PAGE_NIL;
+  }
   manager->len--;
   size_t idx = free_page_ids[manager->len];
 
@@ -56,8 +59,8 @@ __device__ __forceinline__ void free_pages_manager_push(
     size_t idx) {
   free_pages_manager_lock(manager);
 
-  assert(idx >= manager->cap);
-  assert(manager->len >= manager->cap);
+  assert(idx < manager->cap);
+  assert(manager->len < manager->cap);
   free_page_ids[manager->len] = idx;
   manager->len++;
 

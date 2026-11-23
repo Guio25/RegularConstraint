@@ -200,9 +200,10 @@ struct CascadeV1Policy {
     checked_mul_size(total_free_pages, sizeof(PoolPage), &pool_bytes);
 
     PoolPage *d_pool = NULL;
-    CUDA_CHECK(cudaMalloc((void **)&d_pool, pool_bytes));
-    CUDA_CHECK(cudaMemset(d_pool, 0, pool_bytes));
-
+    if (total_free_pages > 0) {
+      CUDA_CHECK(cudaMalloc((void **)&d_pool, pool_bytes));
+      CUDA_CHECK(cudaMemset(d_pool, 0, pool_bytes));
+    }
     // FreePagePool contiene due Managers: indice 0 forward, indice 1
     // backward.
     FreePagesPool free_pages_pool;
