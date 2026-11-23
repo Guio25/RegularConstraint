@@ -2,6 +2,7 @@
 
 #include "cuda_utils.cuh"
 #include "freepages.cuh"
+#include "gpu_timer.cuh"
 #include "regular.h"
 #include "regular_common.cuh"
 

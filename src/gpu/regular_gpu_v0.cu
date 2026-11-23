@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "cuda_utils.cuh"
+#include "gpu_timer.cuh"
 #include "regular.h"
 #include "regular_common.cuh"
 #define BX 32
@@ -27,7 +28,34 @@ __global__ static void cascade(
 // Policy per la versione V0
 struct CascadeV0Policy {
   static void launch(int i, int Q, int m, int n, Ctx *c, int threads) {
+    int device;
+    cudaDeviceProp prop;
+
+    CUDA_CHECK(cudaGetDevice(&device));
+
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
+
+    if (n > prop.maxGridSize[2]) {
+      DIE("gpu_v0_create: Il numero di variabili supera la capacità della GPU");
+    }
+
     size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
+
+    cudaFuncAttributes attr;
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, cascade));
+
+    size_t total_shared = shared_bytes + attr.sharedSizeBytes;
+
+    if (total_shared > (size_t)prop.sharedMemPerBlock) {
+      if (total_shared > (size_t)prop.sharedMemPerBlockOptin)
+        DIE("Shared memory richiesta superiore al limite della GPU");
+
+      CUDA_CHECK(cudaFuncSetAttribute(
+          cascade,
+          cudaFuncAttributeMaxDynamicSharedMemorySize,
+          (int)shared_bytes));
+    }
+
     // Specifico di V0: 2 blocchi e il kernel "cascade" originale
     cascade<<<2, threads, shared_bytes>>>(
         i,
@@ -128,34 +156,6 @@ void *gpu_v0_create(const Dfa *dfa, int n) {
 
   if (n <= 0 || m <= 0 || Q <= 0)
     DIE("gpu_v0_create: dimensioni n_vars/dominio/automa incoerenti");
-
-  int device;
-  cudaDeviceProp prop;
-
-  CUDA_CHECK(cudaGetDevice(&device));
-
-  CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-
-  if (n > prop.maxGridSize[2]) {
-    DIE("gpu_v0_create: Il numero di variabili supera la capacità della GPU");
-  }
-
-  size_t shared_bytes = 2 * (size_t)Q * sizeof(uint32_t);
-
-  cudaFuncAttributes attr;
-  CUDA_CHECK(cudaFuncGetAttributes(&attr, cascade));
-
-  size_t total_shared = shared_bytes + attr.sharedSizeBytes;
-
-  if (total_shared > (size_t)prop.sharedMemPerBlock) {
-    if (total_shared > (size_t)prop.sharedMemPerBlockOptin)
-      DIE("Shared memory richiesta superiore al limite della GPU");
-
-    CUDA_CHECK(cudaFuncSetAttribute(
-        cascade,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)shared_bytes));
-  }
 
   c->dfa = dfa;
   c->n = n;

@@ -1,11 +1,5 @@
 # Makefile - build CPU e CUDA
-
-ARG1 ?= 50
-ARG2 ?= 10
-ARG3 ?= 40
-ARG4 ?= 30
-ARG5 ?= 20
-ARG6 ?= 1
+SHELL := /bin/bash
 
 TEST_DEBUG ?= 0
 
@@ -17,12 +11,35 @@ CFLAGS += -MMD -MP
 CFLAGS += -DTEST_DEBUG=$(TEST_DEBUG)
 
 NVCCFLAGS ?= -O2 -g
-NVCCFLAGS += -arch=sm_52
 
 CPPFLAGS += -D_POSIX_C_SOURCE=200809L -DTEST_DEBUG=$(TEST_DEBUG) -Iinclude
 
 LDFLAGS ?=
 LDLIBS  ?=
+
+# Argomenti default: [n] [m] [Q] [density] [reps] [assegnamenti] [seed]
+ARG1 ?= 50
+ARG2 ?= 10
+ARG3 ?= 40
+ARG4 ?= 0.30
+ARG5 ?= 10
+ARG6 ?= 20
+ARG7 ?= 1
+
+# Sequenza di configurazioni n,m,Q (da facile a difficile)
+BENCH_CONFIGS := \
+	20,10,256 \
+	40,20,1024 \
+	64,32,2048 \
+	96,48,4096 \
+	128,64,6000 \
+	96,64,16384 \
+	128,64,32768 \
+	128,64,65536 \
+	128,64,131072
+
+
+BENCH_OUT ?= bench_results.csv
 
 # Selezione modalità di compilazione
 USE_CUDA ?= 0
@@ -114,9 +131,24 @@ test-debug:
 test-run: $(BIN_DIR)/test_regular
 	./$<
 
-# Benchmark
+# Benchmark singolo
 bench: $(BIN_DIR)/bench
-	./$< $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6)
+	./$< $(ARG1) $(ARG2) $(ARG3) $(ARG4) $(ARG5) $(ARG6) $(ARG7)
+
+# Suite completa su tutte le configurazioni (salva anche su $(BENCH_OUT))
+bench-all: $(BIN_DIR)/bench
+	@rm -f $(BENCH_OUT)
+	@first=1; \
+	for cfg in $(BENCH_CONFIGS); do \
+		IFS=',' read -r n m Q <<< "$$cfg"; \
+		echo "=== Running n=$$n m=$$m Q=$$Q density=$(ARG4) reps=$(ARG5) K=$(ARG6) seed=$(ARG7) ===" >&2; \
+		if [ $$first -eq 1 ]; then \
+			./$< $$n $$m $$Q $(ARG4) $(ARG5) $(ARG6) $(ARG7) | tee -a $(BENCH_OUT); \
+			first=0; \
+		else \
+			./$< $$n $$m $$Q $(ARG4) $(ARG5) $(ARG6) $(ARG7) | tail -n +2 | tee -a $(BENCH_OUT); \
+		fi; \
+	done
 
 # Build CUDA
 gpu:
@@ -131,11 +163,16 @@ gpu-test-debug:
 	rm -f build/cuda/test_regular.o
 	$(MAKE) USE_CUDA=1 TEST_DEBUG=1 test-run
 
-# Benchmark CUDA
+# Benchmark CUDA singolo
 gpu-bench:
 	$(MAKE) USE_CUDA=1 bench \
 		ARG1=$(ARG1) ARG2=$(ARG2) ARG3=$(ARG3) \
-		ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6)
+		ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6) ARG7=$(ARG7)
+
+# Suite completa CUDA su tutte le configurazioni
+gpu-bench-all:
+	$(MAKE) USE_CUDA=1 bench-all \
+		ARG4=$(ARG4) ARG5=$(ARG5) ARG6=$(ARG6) ARG7=$(ARG7) BENCH_OUT=$(BENCH_OUT)
 
 # Pulizia
 clean:
@@ -144,4 +181,4 @@ clean:
 # Dipendenze automatiche
 -include $(wildcard build/cpu/*.d build/cuda/*.d)
 
-.PHONY: all test test-debug bench gpu gpu-test gpu-test-debug gpu-bench clean
+.PHONY: all test test-debug test-run bench bench-all gpu gpu-test gpu-test-debug gpu-bench gpu-bench-all clean

@@ -1,133 +1,488 @@
-/* bench.c: confronta tutte le implementazioni su istanze
- * casuali come nel paper.
+/*
+ * bench.c: confronta tutte le implementazioni su istanze casuali.
  *
  * Per ogni istanza soddisfacibile:
- *   1. si misura filter() su domini pieni;
- *   2. si simula una ricerca: per K volte si sceglie una variabile a caso, si
- *      sceglie a caso un valore del suo dominio e lo si "assegna", cioe' si
- *      chiama remove_value su tutti gli altri valori di quel dominio.
- *      Si cronometra l'assegnamento intero.
+ *   1. misura filter() su domini pieni;
+ *   2. simula una ricerca: per K volte sceglie una variabile a caso,
+ *      sceglie un valore del suo dominio e lo assegna rimuovendo tutti
+ *      gli altri valori mediante remove_value().
  *
- * Uso: bin/bench [n] [m] [Q] [reps] [assegnamenti] [seed]
- * Output CSV: impl,n,m,Q,reps,filter_ms,per_assign_us,per_removal_us */
+ * Ogni implementazione viene eseguita in un processo separato. In questo
+ * modo un abort, un segmentation fault o un errore fatale di una singola
+ * implementazione non impedisce di provare quelle successive.
+ *
+ * Uso:
+ *   bin/bench [n] [m] [Q] [density] [reps] [assegnamenti] [seed]
+ *
+ * Valori predefiniti:
+ *   n=50, m=10, Q=40, density=0.30, reps=30,
+ *   assegnamenti=20, seed=1.
+ *
+ * Output CSV:
+ *   impl,n,m,Q,reps,density,filter_ms,per_assign_us,per_removal_us
+ *
+ * Nota: il programma usa fork()/execvp()/waitpid() e quindi è pensato
+ *       per sistemi POSIX (ad es. Linux).
+ */
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "regular.h"
 
-int main(int argc, char **argv) {
-  int n = argc > 1 ? atoi(argv[1]) : 50;
-  int m = argc > 2 ? atoi(argv[2]) : 10;
-  int Q = argc > 3 ? atoi(argv[3]) : 40;
-  int reps = argc > 4 ? atoi(argv[4]) : 30;
-  int K = argc > 5 ? atoi(argv[5]) : 20; /* assegnamenti simulati per istanza */
-  uint64_t seed = argc > 6 ? (uint64_t)atoll(argv[6]) : 1;
+/* Codici di uscita del worker. */
+enum {
+  WORKER_OK = 0,
+  WORKER_ERROR = 1,
+  WORKER_UNAVAILABLE = 2,
+  WORKER_ANOMALY = 3
+};
 
-  printf("impl,n,m,Q,reps,filter_ms,per_assign_us,per_removal_us\n");
-  for (int k = 0; REGULAR_IMPLS[k]; k++) {
-    const RegularImpl *impl = REGULAR_IMPLS[k];
-    double t_filter = 0, t_assign = 0;
-    long n_assign = 0, n_rem = 0;
-    int done = 0;
-    Rng rng;
-    rng_seed(&rng, seed); /* stessa sequenza di istanze per ogni impl */
+static int parse_int_arg(const char *text, int *value) {
+  char *end = NULL;
+  long parsed;
 
-    for (int r = 0; r < reps; r++) {
-      Dfa *M = NULL;
-      Domains *D = NULL;
-      void *ctx = NULL;
+  errno = 0;
+  parsed = strtol(text, &end, 10);
 
-      uint8_t unavailable = 0;
-      /* genera un'istanza soddisfacibile (riprova se l'automa e' ostile) */
-      for (int tries = 0; tries < 100; tries++) {
-        M = dfa_random(Q, m, 0.30, 0.50, &rng);
-        D = domains_create(n, m);
-        ctx = impl->create ? impl->create(M, n) : NULL;
-        if (!ctx) {
-          unavailable = 1;
-          break;
-        }
-        impl->timer_start();
-        RegStatus st = impl->filter(ctx, D);
-        double dt = impl->timer_end();
-        if (st == REG_OK) {
-          t_filter += dt; /* si contano solo le istanze valide */
-          break;
-        }
-        impl->destroy(ctx);
-        ctx = NULL;
+  if (errno != 0 || end == text || *end != '\0' || parsed < INT32_MIN ||
+      parsed > INT32_MAX) {
+    return 0;
+  }
+
+  *value = (int)parsed;
+  return 1;
+}
+
+static int parse_density_arg(const char *text, double *value) {
+  char *end = NULL;
+  double parsed;
+
+  errno = 0;
+  parsed = strtod(text, &end);
+
+  if (errno != 0 || end == text || *end != '\0' || !isfinite(parsed) ||
+      parsed < 0.0 || parsed > 1.0) {
+    return 0;
+  }
+
+  *value = parsed;
+  return 1;
+}
+
+static int parse_seed_arg(const char *text, uint64_t *value) {
+  char *end = NULL;
+  unsigned long long parsed;
+
+  if (text[0] == '-') {
+    return 0;
+  }
+
+  errno = 0;
+  parsed = strtoull(text, &end, 10);
+
+  if (errno != 0 || end == text || *end != '\0') {
+    return 0;
+  }
+
+  *value = (uint64_t)parsed;
+  return 1;
+}
+
+/*
+ * Esegue una sola implementazione.
+ * Questa funzione viene chiamata esclusivamente nel processo worker.
+ */
+static int run_one_impl(
+    int impl_index,
+    int n,
+    int m,
+    int Q,
+    double density,
+    int reps,
+    int assignments,
+    uint64_t seed) {
+  const RegularImpl *impl = REGULAR_IMPLS[impl_index];
+
+  double t_filter = 0.0;
+  double t_assign = 0.0;
+  long n_assign = 0;
+  long n_rem = 0;
+  int done = 0;
+
+  Rng rng;
+  rng_seed(&rng, seed);
+
+  for (int r = 0; r < reps; r++) {
+    Dfa *M = NULL;
+    Domains *D = NULL;
+    void *ctx = NULL;
+    int unavailable = 0;
+
+    /* Genera un'istanza soddisfacibile; riprova se filter() fallisce. */
+    for (int tries = 0; tries < 100; tries++) {
+      M = dfa_random(Q, m, density, 0.50, &rng);
+      if (!M) {
+        fprintf(stderr, "# %s: dfa_random ha restituito NULL\n", impl->name);
+        return WORKER_ERROR;
+      }
+
+      D = domains_create(n, m);
+      if (!D) {
+        fprintf(
+            stderr, "# %s: domains_create ha restituito NULL\n", impl->name);
+        dfa_free(M);
+        return WORKER_ERROR;
+      }
+
+      ctx = impl->create ? impl->create(M, n) : NULL;
+      if (!ctx) {
+        unavailable = 1;
         dfa_free(M);
         domains_free(D);
         M = NULL;
         D = NULL;
+        break;
       }
-      if (!ctx) {
-        if (M) dfa_free(M);
-        if (D) domains_free(D);
-        if (unavailable) break;
-        fprintf(
-            stderr,
-            "# %s: nessuna istanza valida dopo 100 tentativi (ripetizione "
-            "%d)\n",
-            impl->name,
-            r);
-        continue;
+
+      impl->timer_start();
+      RegStatus st = impl->filter(ctx, D);
+      double dt = impl->timer_end();
+
+      if (st == REG_OK) {
+        t_filter += dt;
+        break;
       }
-      done++;
 
-      /* ricerca simulata: K assegnamenti di variabili scelte a caso */
-      uint8_t failed = 0;
-      for (int a = 0; a < K && !failed; a++) {
-        int i = rng_int(&rng, n);
-
-        int cnt = 0; /* quanti valori ha ancora il dominio di x_i */
-        for (int j = 0; j < m; j++) cnt += DOM(D, i, j);
-        if (cnt <= 1) continue;
-
-        int pick = rng_int(&rng, cnt), keep = -1; /* valore scelto */
-        for (int j = 0; j < m; j++)
-          if (DOM(D, i, j) && pick-- == 0) {
-            keep = j;
-            break;
-          }
-
-        /* assegnamento = rimuovere tutti gli altri valori del dominio */
-        impl->timer_start();
-        for (int j = 0; j < m; j++) {
-          if (j == keep || !DOM(D, i, j)) continue;
-          n_rem++;
-          if (impl->remove_value(ctx, D, i, j) == REG_FAIL) {
-            failed = 1; /* non dovrebbe succedere: dopo la GAC ogni valore ha
-                           un supporto */
-            break;
-          }
-        }
-        t_assign += impl->timer_end();
-        n_assign++;
+      /* L'istanza non è soddisfacibile: libera e genera nuovamente. */
+      if (impl->destroy) {
+        impl->destroy(ctx);
       }
-      if (failed)
-        fprintf(
-            stderr,
-            "# %s: ANOMALIA: vincolo fallito durante un assegnamento\n",
-            impl->name);
+      ctx = NULL;
 
-      impl->destroy(ctx);
       dfa_free(M);
       domains_free(D);
+      M = NULL;
+      D = NULL;
     }
-    if (!done) {
-      fprintf(stderr, "# %s: non disponibile, saltata\n", impl->name);
+
+    if (!ctx) {
+      if (M) dfa_free(M);
+      if (D) domains_free(D);
+
+      if (unavailable) {
+        fprintf(stderr, "# %s: implementazione non disponibile\n", impl->name);
+        return WORKER_UNAVAILABLE;
+      }
+
+      fprintf(
+          stderr,
+          "# %s: nessuna istanza valida dopo 100 tentativi "
+          "(ripetizione %d)\n",
+          impl->name,
+          r);
       continue;
     }
-    printf(
-        "%s,%d,%d,%d,%d,%.4f,%.3f,%.3f\n",
-        impl->name,
-        n,
-        m,
-        Q,
-        done,
-        1e3 * t_filter / done,
-        n_assign ? 1e6 * t_assign / n_assign : 0.0,
-        n_rem ? 1e6 * t_assign / n_rem : 0.0);
+
+    done++;
+
+    /* Simula assignments assegnamenti di variabili scelte a caso. */
+    int failed = 0;
+
+    for (int a = 0; a < assignments && !failed; a++) {
+      int i = rng_int(&rng, n);
+
+      /* Conta i valori ancora presenti nel dominio di x_i. */
+      int cnt = 0;
+      for (int j = 0; j < m; j++) {
+        cnt += DOM(D, i, j) != 0;
+      }
+
+      if (cnt <= 1) {
+        continue;
+      }
+
+      /* Sceglie uniformemente uno dei valori ancora disponibili. */
+      int pick = rng_int(&rng, cnt);
+      int keep = -1;
+
+      for (int j = 0; j < m; j++) {
+        if (DOM(D, i, j) && pick-- == 0) {
+          keep = j;
+          break;
+        }
+      }
+
+      if (keep < 0) {
+        fprintf(
+            stderr,
+            "# %s: impossibile individuare il valore scelto\n",
+            impl->name);
+        failed = 1;
+        break;
+      }
+
+      /* Assegnamento: rimuove tutti gli altri valori del dominio. */
+      impl->timer_start();
+
+      for (int j = 0; j < m; j++) {
+        if (j == keep || !DOM(D, i, j)) {
+          continue;
+        }
+
+        n_rem++;
+
+        if (impl->remove_value(ctx, D, i, j) == REG_FAIL) {
+          failed = 1;
+          break;
+        }
+      }
+
+      t_assign += impl->timer_end();
+      n_assign++;
+    }
+
+    if (failed) {
+      fprintf(
+          stderr,
+          "# %s: ANOMALIA durante un assegnamento "
+          "(ripetizione %d)\n",
+          impl->name,
+          r);
+
+      if (impl->destroy) {
+        impl->destroy(ctx);
+      }
+      dfa_free(M);
+      domains_free(D);
+      return WORKER_ANOMALY;
+    }
+
+    if (impl->destroy) {
+      impl->destroy(ctx);
+    }
+    dfa_free(M);
+    domains_free(D);
   }
+
+  if (!done) {
+    fprintf(
+        stderr,
+        "# %s: nessuna istanza valida, implementazione saltata\n",
+        impl->name);
+    return WORKER_UNAVAILABLE;
+  }
+
+  printf(
+      "%s,%d,%d,%d,%d,%.6f,%.4f,%.3f,%.3f\n",
+      impl->name,
+      n,
+      m,
+      Q,
+      done,
+      density,
+      1e3 * t_filter / done,
+      n_assign ? 1e6 * t_assign / n_assign : 0.0,
+      n_rem ? 1e6 * t_assign / n_rem : 0.0);
+
+  fflush(stdout);
+  return WORKER_OK;
+}
+
+static int run_worker(int argc, char **argv) {
+  int impl_index;
+  int n;
+  int m;
+  int Q;
+  double density;
+  int reps;
+  int assignments;
+  uint64_t seed;
+
+  /*
+   * Forma:
+   * bench --worker impl_index n m Q density reps assignments seed
+   * argc = 10, argv[1] = "--worker".
+   */
+  if (argc != 10 || !parse_int_arg(argv[2], &impl_index) ||
+      !parse_int_arg(argv[3], &n) || !parse_int_arg(argv[4], &m) ||
+      !parse_int_arg(argv[5], &Q) || !parse_density_arg(argv[6], &density) ||
+      !parse_int_arg(argv[7], &reps) || !parse_int_arg(argv[8], &assignments) ||
+      !parse_seed_arg(argv[9], &seed)) {
+    fprintf(stderr, "# Argomenti worker non validi\n");
+    return WORKER_ERROR;
+  }
+
+  if (impl_index < 0 || n <= 0 || m <= 0 || Q <= 0 || reps <= 0 ||
+      assignments < 0) {
+    fprintf(stderr, "# Parametri worker fuori intervallo\n");
+    return WORKER_ERROR;
+  }
+
+  int impl_count = 0;
+  while (REGULAR_IMPLS[impl_count]) {
+    impl_count++;
+  }
+
+  if (impl_index >= impl_count) {
+    fprintf(stderr, "# Indice implementazione non valido\n");
+    return WORKER_ERROR;
+  }
+
+  return run_one_impl(impl_index, n, m, Q, density, reps, assignments, seed);
+}
+
+int main(int argc, char **argv) {
+  /* Modalità worker: esegue una sola implementazione. */
+  if (argc > 1 && strcmp(argv[1], "--worker") == 0) {
+    return run_worker(argc, argv);
+  }
+
+  if (argc > 8) {
+    fprintf(
+        stderr,
+        "Uso: %s [n] [m] [Q] [density] [reps] "
+        "[assegnamenti] [seed]\n",
+        argv[0]);
+    return 1;
+  }
+
+  int n = 50;
+  int m = 10;
+  int Q = 40;
+  double density = 0.30;
+  int reps = 30;
+  int assignments = 20;
+  uint64_t seed = 1;
+
+  if ((argc > 1 && !parse_int_arg(argv[1], &n)) ||
+      (argc > 2 && !parse_int_arg(argv[2], &m)) ||
+      (argc > 3 && !parse_int_arg(argv[3], &Q)) ||
+      (argc > 4 && !parse_density_arg(argv[4], &density)) ||
+      (argc > 5 && !parse_int_arg(argv[5], &reps)) ||
+      (argc > 6 && !parse_int_arg(argv[6], &assignments)) ||
+      (argc > 7 && !parse_seed_arg(argv[7], &seed))) {
+    fprintf(stderr, "# Uno o più parametri non sono validi\n");
+    fprintf(
+        stderr,
+        "Uso: %s [n] [m] [Q] [density] [reps] "
+        "[assegnamenti] [seed]\n",
+        argv[0]);
+    return 1;
+  }
+
+  if (n <= 0 || m <= 0 || Q <= 0 || reps <= 0 || assignments < 0) {
+    fprintf(
+        stderr,
+        "# n, m, Q e reps devono essere positivi; "
+        "assegnamenti deve essere non negativo\n");
+    return 1;
+  }
+
+  /* Una sola intestazione CSV, scritta dal processo principale. */
+  printf(
+      "impl,n,m,Q,reps,density,filter_ms,"
+      "per_assign_us,per_removal_us\n");
+  fflush(stdout);
+
+  for (int k = 0; REGULAR_IMPLS[k]; k++) {
+    const RegularImpl *impl = REGULAR_IMPLS[k];
+
+    char index_s[32];
+    char n_s[32];
+    char m_s[32];
+    char Q_s[32];
+    char density_s[64];
+    char reps_s[32];
+    char assignments_s[32];
+    char seed_s[32];
+
+    snprintf(index_s, sizeof(index_s), "%d", k);
+    snprintf(n_s, sizeof(n_s), "%d", n);
+    snprintf(m_s, sizeof(m_s), "%d", m);
+    snprintf(Q_s, sizeof(Q_s), "%d", Q);
+    snprintf(density_s, sizeof(density_s), "%.17g", density);
+    snprintf(reps_s, sizeof(reps_s), "%d", reps);
+    snprintf(assignments_s, sizeof(assignments_s), "%d", assignments);
+    snprintf(seed_s, sizeof(seed_s), "%llu", (unsigned long long)seed);
+
+    char *child_argv[] = {
+        argv[0],
+        "--worker",
+        index_s,
+        n_s,
+        m_s,
+        Q_s,
+        density_s,
+        reps_s,
+        assignments_s,
+        seed_s,
+        NULL};
+
+    pid_t pid = fork();
+
+    if (pid < 0) {
+      perror("fork");
+      fprintf(
+          stderr,
+          "# %s: impossibile creare il processo worker; "
+          "implementazione saltata\n",
+          impl->name);
+      continue;
+    }
+
+    if (pid == 0) {
+      /* Il figlio esegue una nuova istanza del programma. */
+      execvp(argv[0], child_argv);
+      perror("execvp");
+      _exit(127);
+    }
+
+    /* Il processo principale attende il worker corrente. */
+    int status = 0;
+    pid_t waited;
+
+    do {
+      waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (waited < 0) {
+      perror("waitpid");
+      fprintf(stderr, "# %s: errore durante l'attesa del worker\n", impl->name);
+      continue;
+    }
+
+    if (WIFEXITED(status)) {
+      int code = WEXITSTATUS(status);
+
+      if (code != WORKER_OK) {
+        fprintf(
+            stderr,
+            "# %s: worker terminato con codice %d; "
+            "si passa all'implementazione successiva\n",
+            impl->name,
+            code);
+      }
+    } else if (WIFSIGNALED(status)) {
+      fprintf(
+          stderr,
+          "# %s: worker terminato dal segnale %d; "
+          "si passa all'implementazione successiva\n",
+          impl->name,
+          WTERMSIG(status));
+    } else {
+      fprintf(stderr, "# %s: worker terminato in modo inatteso\n", impl->name);
+    }
+  }
+
   return 0;
 }
