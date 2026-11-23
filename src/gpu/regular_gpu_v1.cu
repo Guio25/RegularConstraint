@@ -116,19 +116,14 @@ __device__ void cascade_backward_v1(
     FreePagesManager *manager);
 
 // Calcola F(R,W,K) come definita per il dimensionamento del pool.
-// R = Q-C, W = numero di warp per block, K = PAGE_SIZE.
-static size_t cascade_v1_F(size_t R, size_t W, size_t K) {
-  if (R == 0) return 0;
-  if (W == 0 || K == 0) {
-    DIE("cascade_v1_F: W e K devono essere positivi");
+// R = Q-C, K = PAGE_SIZE.
+static size_t cascade_v1_F(size_t R, size_t K) {
+  if (K == 0) {
+    DIE("cascade_v1_F: K deve essere positivo");
   }
-  if (R < W) return R;
 
-  size_t extra = (R - W) / K;
-  if (extra > SIZE_MAX - W) {
-    DIE("cascade_v1_F: overflow nel calcolo di F");
-  }
-  return W + extra;
+  // ceil(R / K), senza rischio di overflow in R + K - 1.
+  return R / K + (R % K != 0);
 }
 
 // Policy per la nuova versione (es. V1) con griglia e kernel differenti
@@ -180,9 +175,8 @@ struct CascadeV1Policy {
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         (int)shared_bytes));
 
-    const size_t W = (size_t)threads / 32;  // W è il numero di warp per blocco.
     const size_t R = ((size_t)Q > C) ? ((size_t)Q - C) : 0;
-    const size_t F = cascade_v1_F(R, W, PAGE_SIZE);
+    const size_t F = cascade_v1_F(R, PAGE_SIZE);
 
     // Capacità di ciascun FreePagesManager = 2*B*F pagine.
     size_t free_pages_capacity_per_direction = 0;
