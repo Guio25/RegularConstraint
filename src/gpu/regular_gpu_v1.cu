@@ -116,7 +116,7 @@ __device__ void cascade_backward_v1(
     size_t *free_page_ids,
     FreePagesManager *manager);
 
-// Calcola F(R,W,K) come definita per il dimensionamento del pool.
+// Calcola F(R,K) come definita per il dimensionamento del pool.
 // R = Q-C, K = PAGE_SIZE.
 static size_t cascade_v1_F(size_t R, size_t K) {
   if (K == 0) {
