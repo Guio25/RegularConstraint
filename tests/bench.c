@@ -19,7 +19,10 @@
  *   assegnamenti=20, seed=1.
  *
  * Output CSV:
- *   impl,n,m,Q,reps,density,filter_ms,per_assign_us,per_removal_us
+ *   impl,n,m,Q,reps,density,filter_ms,per_assign_ms,per_removal_ms
+ *
+ * If a worker fails before producing a complete result, the parent still
+ * emits a CSV row with reps=0 and NaN timings.
  *
  * Nota: il programma usa fork()/execvp()/waitpid() e quindi è pensato
  *       per sistemi POSIX (ad es. Linux).
@@ -298,6 +301,21 @@ static int run_one_impl(
   return WORKER_OK;
 }
 
+/*
+ * Emits a placeholder row when a worker cannot produce a complete result.
+ * reps=0 and NaN timings mark the measurements as unavailable; they must
+ * not be interpreted as zero execution time.
+ */
+static void print_failed_csv_row(
+    const RegularImpl *impl,
+    int n,
+    int m,
+    int Q,
+    double density) {
+  printf("%s,%d,%d,%d,0,%.6f,nan,nan,nan\n", impl->name, n, m, Q, density);
+  fflush(stdout);
+}
+
 static int run_worker(int argc, char **argv) {
   int impl_index;
   int n;
@@ -437,6 +455,7 @@ int main(int argc, char **argv) {
           "# %s: impossibile creare il processo worker; "
           "implementazione saltata\n",
           impl->name);
+      print_failed_csv_row(impl, n, m, Q, density);
       continue;
     }
 
@@ -458,8 +477,11 @@ int main(int argc, char **argv) {
     if (waited < 0) {
       perror("waitpid");
       fprintf(stderr, "# %s: errore durante l'attesa del worker\n", impl->name);
+      print_failed_csv_row(impl, n, m, Q, density);
       continue;
     }
+
+    int worker_failed = 0;
 
     if (WIFEXITED(status)) {
       int code = WEXITSTATUS(status);
@@ -471,6 +493,7 @@ int main(int argc, char **argv) {
             "si passa all'implementazione successiva\n",
             impl->name,
             code);
+        worker_failed = 1;
       }
     } else if (WIFSIGNALED(status)) {
       fprintf(
@@ -479,8 +502,14 @@ int main(int argc, char **argv) {
           "si passa all'implementazione successiva\n",
           impl->name,
           WTERMSIG(status));
+      worker_failed = 1;
     } else {
       fprintf(stderr, "# %s: worker terminato in modo inatteso\n", impl->name);
+      worker_failed = 1;
+    }
+
+    if (worker_failed) {
+      print_failed_csv_row(impl, n, m, Q, density);
     }
   }
 
