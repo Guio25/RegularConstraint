@@ -1,6 +1,6 @@
 # Regular Constraint – Parallel GAC Filtering
 
-Framework for implementing, verifying, and benchmarking Pesant’s algorithm for the global **regular** constraint.  
+Framework for implementing, verifying, and benchmarking Pesant’s algorithm variants for the global **regular** constraint.  
 Goal: achieve **Generalized Arc Consistency (GAC)** on a sequence of finite-domain variables constrained to form a word accepted by a DFA, comparing a serial CPU implementation with several parallel GPU (CUDA) versions.
 
 ---
